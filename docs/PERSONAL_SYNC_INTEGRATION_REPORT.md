@@ -1,5 +1,7 @@
 # Countertop personal sync integration
 
+The December 4 update automates first connection and adds release-gated sync. The current behavior and verification results are in the [PWA and synchronization CxR](COUNTERTOP_PWA_SYNC_CXR.md).
+
 **November 18, 2026.** Countertop automatically exchanges whole recipes and explicitly shared shopping reminders with Personal Sync Service (PSS). A household login grants access to the Space preview. The first upload requires a separate choice. The packaged client exchanged updates in both directions between isolated desktop and phone-sized Chrome profiles using the actual service and a temporary SQLite database.
 
 | Release state | Assessment |

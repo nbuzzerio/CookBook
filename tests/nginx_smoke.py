@@ -11,6 +11,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from release_fixture import label_fixture
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "deploy"))
@@ -129,7 +130,10 @@ http {
                 assert r.headers["X-Content-Type-Options"] == "nosniff", name
         (temp / "old-marker").write_bytes(files["release.json"])
         invalid_health = temp / "stale.zip"
-        pack(REPO / "dist", invalid_health, bad_commit)
+        candidate = temp / "candidate"
+        shutil.copytree(REPO / "dist", candidate)
+        label_fixture(candidate, bad_commit)
+        pack(candidate, invalid_health, bad_commit)
         for fault, message in [("stale", "HTTP content mismatch"), ("mime", "incorrect MIME type"),
                                ("scope", "worker scope limit")]:
             flag = temp / fault

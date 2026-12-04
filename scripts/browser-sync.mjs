@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve as path, join } from 'node:path';
 import { createRequire } from 'node:module';
-import { expect } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { chromium, devices, expect } from '@playwright/test';
 import { launchBrowser } from './browser-local.mjs';
 import { readLibrary } from './browser-storage.mjs';
 import { openDatabase, migrate } from '../../personal-sync-service/dist/src/db/database.js';
@@ -24,16 +25,27 @@ let server;
 try {
   migrate(db);
   const owner = await bootstrapOwner(db, 'fixture', password);
-  const family = randomUUID();
-  createSpace(db, owner, { id: family, kind: 'shared', name: 'Family test kitchen' });
+  let family;
   createSpace(db, owner, { id: randomUUID(), kind: 'personal', name: 'Workout only' });
   const app = express();
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const commit = process.env.GITHUB_SHA || execFileSync('git', ['-c', 'safe.directory=' + path('.').replaceAll('\\','/'), 'rev-parse', 'HEAD'], {encoding:'utf8'}).trim();
+  function packaged(dist, sha) {
+    const zip = join(folder, sha + '.zip');
+    const output = join(folder, sha);
+    execFileSync(python, ['deploy/bundle.py', dist, zip, sha]);
+    execFileSync(python, ['-m', 'zipfile', '-e', zip, output]);
+    return express.static(output, { etag: false, lastModified: false, maxAge: 0 });
+  }
+  let serveRelease = packaged('dist', commit);
+  let markerUnavailable = false;
   const exchanges = [];
   let loseNextWrite = false;
   let loseId;
   const transient = [];
   const failuresAt = [];
-  app.use('/apps/recipes', express.static(path('dist')));
+  app.use('/apps/recipes', (req, res, next) => markerUnavailable && req.path === '/release.json'
+    ? res.sendStatus(503) : serveRelease(req, res, next));
   app.use((req, res, next) => {
     if (req.path.endsWith('/exchange') && transient.length) {
       const status = transient.shift();
@@ -63,8 +75,8 @@ try {
   local.ingredients[0].marketHint = 'Saturday';
   browser = await launchBrowser();
   const errors = [];
-  async function device(width, seed) {
-    const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: width < 500 ? 'dark' : 'light' });
+  async function device(width, seed, signedIn = false, openLibrary = false) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: width < 500, hasTouch: width < 500, colorScheme: width < 500 ? 'dark' : 'light' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     if (seed) await context.addInitScript(({ local, recipe }) => {
       if (localStorage.getItem('fixture-seeded')) return;
@@ -78,10 +90,16 @@ try {
     }, { local, recipe });
     const page = await context.newPage();
     page.on('pageerror', e => errors.push(e.message));
-    await page.goto(base + '#/settings');
+    if (signedIn) {
+      const login = await context.request.post(origin+'/api/v1/auth/household-login',{data:{password},headers:{Origin:origin,Referer:origin+'/apps/workout/'}});
+      assert.equal(login.status(),200);
+    }
+    await page.goto(openLibrary ? base : base + '#/settings');
     await expect(page.getByRole('button', {name:'Sync',exact:true})).toHaveCount(1);
-    await expect(page.locator('#advanced-sync')).not.toHaveAttribute('open','');
-    await page.getByText('Advanced sync settings', {exact:true}).click();
+    if (!openLibrary) {
+      await expect(page.locator('#advanced-sync')).not.toHaveAttribute('open','');
+      await page.getByText('Advanced sync settings', {exact:true}).click();
+    }
     return { page, context };
   }
   // Abort the first migration after its recovery copy has committed.
@@ -122,16 +140,11 @@ try {
   await interrupted.close();
 
   const pc = await device(1280, true);
-  const phone = await device(360, false);
   const button = (p,name) => p.getByRole('button',{ name,exact:true });
   async function signIn(p) {
     await p.getByLabel('Household password').fill(password);
     await button(p,'Sign in').click();
     await expect(button(p,'Sign out')).toBeVisible();
-  }
-  async function preview(p) {
-    await button(p,'Preview shared cookbook').click();
-    await expect(p.getByRole('heading',{name:'Review this Space'})).toBeVisible();
   }
   const records = () => db.prepare("SELECT kind,id,payload,revision,deleted FROM records WHERE app_id='recipes' AND space_id=?").all(family);
   const record = (kind,id) => records().find(r=>r.kind===kind && r.id===id);
@@ -155,16 +168,23 @@ try {
     await preview.getByRole('button',{name:'Import recipes'}).click();
     await expect(preview).toHaveCount(0);
   }
-  const connected = async p => { await button(p,'Apply choices and connect').click(); await idle(p); };
   await signIn(pc.page);
-  assert.equal(records().length,0);
-  await preview(pc.page);
-  assert.equal(await pc.page.getByLabel('Shared Space',{exact:true}).count(),0);
-  await pc.page.getByRole('group',{name:'Upload selected local recipes'}).getByLabel(local.name).check();
-  await pc.page.getByRole('group',{name:'Upload selected local recipes'}).getByLabel(recipe.name).check();
-  await pc.page.getByRole('group',{name:'Share selected personal reminders'}).getByLabel(/Choose local cheese/).check();
-  assert.equal(records().length,0);
-  await connected(pc.page);
+  await idle(pc.page);
+  family = (await readLibrary(pc.page)).scope.spaceId;
+  assert.equal((await readLibrary(pc.page)).boundSpace.name, 'Household');
+  const exportCopies = pc.page.waitForEvent('download');
+  await button(pc.page,'Download recovery copies').click();
+  const copies = JSON.parse(await readFile(await (await exportCopies).path(),'utf8')).copies;
+  const initial = copies.find(c=>c.reason==='Before initial household reconciliation');
+  assert.deepEqual(initial.state.recipes,[recipe,local]);
+  assert.equal(initial.state.privateNotes[local.id],'Private brand');
+  assert.ok(Object.fromEntries(initial.entries)['countertop:v1:session:'+local.id]);
+  assert.ok(!records().some(r => r.kind === 'shopping-note'));
+  const consent = pc.page.getByRole('group',{name:'Share edits to these shopping reminders'}).getByLabel(recipe.name);
+  await consent.click();
+  await expect(consent).toBeChecked();
+  await expect.poll(()=>record('shopping-note', recipe.id)?.revision).toBe(1);
+  await idle(pc.page);
   assert.equal(records().length,3);
   assert.deepEqual(JSON.parse(record('recipe',local.id).payload),local);
   assert.ok(!record('shopping-note',local.id));
@@ -172,24 +192,109 @@ try {
   assert.ok(sessionBefore);
 
   // An existing household cookie obtained from the Workout path restores without another form.
-  const login = await phone.context.request.post(origin+'/api/v1/auth/household-login',{data:{password},headers:{Origin:origin,Referer:origin+'/apps/workout/'}});
-  assert.equal(login.status(),200);
+  const roundTrip = {...local, id:'acceptance-dinner', name:'PC import'};
+  await importRecipes(pc.page, [roundTrip]);
+  const otherSpace = randomUUID();
+  createSpace(db,owner,{id:otherSpace,name:'Separate fixture',kind:'shared'});
+  const phone = await device(360, false, true, true);
+  await expect(phone.page.locator('.recipe-card').filter({hasText:roundTrip.name})).toHaveCount(1);
+  await phone.page.goto(base+'#/settings/sync');
   const noCsrf = await phone.context.request.post(origin+'/api/v1/apps/recipes/exchange',{data:{},headers:{Origin:origin}});
   assert.equal(noCsrf.status(),403);
-  await phone.page.reload();
-  await phone.page.getByText('Advanced sync settings',{exact:true}).click();
   await expect(button(phone.page,'Sign out')).toBeVisible();
   await expect(phone.page.getByLabel('Household password')).toHaveCount(0);
   assert.equal(await phone.page.locator('select option').filter({hasText:'Workout only'}).count(),0);
-  await preview(phone.page);
-  await expect(phone.page.locator('#advanced-sync li').filter({hasText:recipe.id}).first()).toContainText('Exact match');
-  const writesBeforePhone = records().map(r=>r.revision);
-  await connected(phone.page);
-  assert.deepEqual(records().map(r=>r.revision),writesBeforePhone);
+  await idle(phone.page);
+  await expect.poll(async () => (await readLibrary(phone.page)).recipes.find(r=>r.id===roundTrip.id)).toEqual(roundTrip);
+  assert.equal((await readLibrary(phone.page)).scope.spaceId, family);
+  const mobileEdit = {...roundTrip, name:'Mobile edition'};
+  await importRecipes(phone.page, [mobileEdit]);
+  await expect.poll(async () => (await readLibrary(pc.page)).recipes.find(r=>r.id===roundTrip.id),{timeout:75000}).toEqual(mobileEdit);
+  console.log('PASS complete PC import and mobile edit via automatic sync on independent signed-in devices');
   assert.deepEqual((await readLibrary(phone.page)).recipes.find(r=>r.id===local.id),local);
   assert.equal((await readLibrary(phone.page)).sharedNotes[recipe.id],'Choose local cheese');
   assert.equal((await readLibrary(phone.page)).privateNotes[local.id],undefined);
   assert.equal(await phone.page.evaluate(()=>localStorage.getItem('countertop:v1:favorites')),null);
+
+  // Inspect Chromium's actual installability result for the packaged app.
+  for (const [profile, options] of [['desktop-install',{viewport:null}], ['mobile-emulation-install',devices['Pixel 7']]]) {
+    const installProfile = await chromium.launchPersistentContext(join(folder,profile), {
+      channel: process.platform === 'win32' ? 'chrome' : 'chromium',
+      ...options,
+      args: ['--disable-os-integration'],
+    });
+    try {
+      const page = await installProfile.newPage();
+      await page.goto(base);
+      await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+      const cdp = await installProfile.newCDPSession(page);
+      const manifest = await cdp.send('Page.getAppManifest');
+      assert.deepEqual(manifest.errors, []);
+      assert.equal(JSON.parse(manifest.data).start_url, '/apps/recipes/');
+      assert.deepEqual((await cdp.send('Page.getInstallabilityErrors')).installabilityErrors, []);
+      await cdp.send('PWA.install', { manifestId: base, installUrlOrBundleUrl: base });
+      try {
+        await cdp.send('PWA.changeAppUserSettings', {manifestId: base, displayMode:'standalone'});
+        const launch = installProfile.waitForEvent('page');
+        await cdp.send('PWA.launch', { manifestId: base });
+        const standalone = await launch;
+        await expect(standalone.locator('.recipe-card')).toHaveCount(3);
+        assert.equal(standalone.url(),base);
+        assert.ok(await standalone.evaluate(() => matchMedia('(display-mode: standalone)').matches));
+        console.log('PASS Chrome PWA installation and standalone launch in '+profile);
+      } finally { await cdp.send('PWA.uninstall', { manifestId: base }); }
+    } finally { await installProfile.close(); }
+  }
+
+  await pc.page.goto(base+'#/settings/sync');
+  await button(pc.page,'Pause sync').click();
+  const held = {...roundTrip,id:'held-for-update'};
+  await importRecipes(pc.page,[held]);
+  const beforeUpgrade = await readLibrary(pc.page);
+  assert.ok(beforeUpgrade.paused && beforeUpgrade.pending.some(p=>p.recordId===held.id));
+  const sibling = await pc.context.newPage();
+  await sibling.goto(base+'#/recipe/'+local.id+'/overview');
+  await button(sibling,'Edit').click();
+  await sibling.getByLabel('Your reminder').fill('Still editing during the update');
+  markerUnavailable = true;
+  const heldOnPhone = {...roundTrip,id:'release-check-pending'};
+  await importRecipes(phone.page,[heldOnPhone]);
+  await expect(phone.page.locator('.pwa-status')).toContainText('Release check unavailable');
+  assert.ok(!record('recipe',heldOnPhone.id));
+
+  // Real second bundle, distinct worker and commit, same application and database.
+  const nextCommit = 'b'.repeat(40);
+  const nextDist = join(folder,'next-dist');
+  execFileSync(process.execPath,['node_modules/vite/bin/vite.js','build','--outDir',nextDist],{env:{...process.env,GITHUB_SHA:nextCommit},stdio:'pipe'});
+  execFileSync(process.execPath,['scripts/cache-app.mjs',nextDist]);
+  serveRelease = packaged(nextDist,nextCommit);
+  markerUnavailable = false;
+  for (const p of [pc.page, sibling, phone.page]) await p.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await expect(button(sibling,'Reload to update')).toBeDisabled();
+  await expect(button(phone.page,'Reload to update')).toBeEnabled();
+  await button(phone.page,'Sync').click();
+  assert.ok(!record('recipe',heldOnPhone.id));
+  await pc.page.getByLabel('Import recipe JSON file').setInputFiles({name:'draft.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(held))});
+  await expect(button(pc.page,'Reload to update')).toBeDisabled();
+  await pc.page.getByRole('region',{name:'Review recipe import'}).getByRole('button',{name:'Cancel'}).click();
+  await button(pc.page,'Reload to update').click();
+  await expect(pc.page.locator('.pwa-status')).toContainText(nextCommit.slice(0,12));
+  assert.equal((await readLibrary(pc.page)).device,beforeUpgrade.device);
+  assert.deepEqual((await readLibrary(pc.page)).pending,beforeUpgrade.pending);
+  assert.equal(await pc.page.evaluate(id=>localStorage.getItem('countertop:v1:session:'+id),local.id),sessionBefore);
+  assert.equal(await sibling.getByLabel('Your reminder').inputValue(),'Still editing during the update');
+  await sibling.close();
+  await pc.page.goto(base+'#/settings/sync');
+  await button(pc.page,'Sync').click();
+  assert.ok(!record('recipe',held.id));
+  await button(pc.page,'Resume sync').click();
+  await idle(pc.page);
+  await button(phone.page,'Reload to update').click();
+  await expect(phone.page.locator('.pwa-status')).toContainText(nextCommit.slice(0,12));
+  await idle(phone.page);
+  assert.deepEqual(JSON.parse(record('recipe',held.id).payload),held);
+  assert.deepEqual(JSON.parse(record('recipe',heldOnPhone.id).payload),heldOnPhone);
+  console.log('PASS installability, unavailable/stale release gates, user-requested worker activation, pending operations, unsaved sibling editor, pause and active timer');
 
   // Offline reload exercises the packaged shell and the canonical database.
   await phone.page.evaluate(async () => { await navigator.serviceWorker.ready; });
@@ -219,12 +324,13 @@ try {
   assert.ok(exchanges.every(e=>!(e.request?.changes??[]).some(op=>!['recipe','shopping-note'].includes(op.kind))));
   // Simultaneous offline edits must expose both copies and allocate a new resolution operation.
   await phone.context.setOffline(true);
-  await importRecipes(phone.page,[{ ...edited, name:'Phone choice' }]);
+  await importRecipes(phone.page,[{ ...edited, name:'Phone choice' },{...recipe,id:'unrelated-conflict-fixture',name:'Unrelated dinner'}]);
   await importRecipes(pc.page,[{ ...edited, name:'PC choice' }]); await idle(pc.page);
-  assert.equal((await readLibrary(phone.page)).pending.length,1);
+  assert.equal((await readLibrary(phone.page)).pending.length,2);
   assert.equal(JSON.parse(record('recipe',local.id).payload).name,'PC choice');
   await phone.context.setOffline(false);
   await expect.poll(async()=>Object.keys((await readLibrary(phone.page)).reviews).length).toBe(1);
+  await expect.poll(()=>record('recipe','unrelated-conflict-fixture')?.revision).toBe(1);
   await phone.page.goto(base+'#/settings/sync');
   await expect(phone.page.locator('.sync-comparison')).toContainText('Both devices');
   const comparison = phone.page.locator('.sync-comparison');
@@ -257,8 +363,6 @@ try {
   assert.equal((await readLibrary(pc.page)).privateNotes[local.id],'Private brand');
 
   // Seed independent streams in the disposable service with the exact same ID.
-  const otherSpace = randomUUID();
-  createSpace(db,owner,{id:otherSpace,name:'Separate fixture',kind:'shared'});
   function external(appId,spaceId,kind,value) {
     const result=exchange(db,owner,appId,{protocolVersion:1,appId,spaceId,deviceId:randomUUID(),cursor:null,changes:[
       {operationId:randomUUID(),baseServerVersion:null,type:'put',recordId:local.id,kind,schemaVersion:1,value,people:[]}
@@ -304,7 +408,7 @@ try {
   await idle(tab);
   assert.ok(exchanges.some(e=>e.result.hasMore));
   assert.equal(record('recipe','fixture-34').revision,1);
-  assert.ok(exchanges.filter(e=>e.status===200).every(e=> (e.request.appId==='recipes' && e.request.spaceId===family && e.request.changes.length<=32 && Buffer.byteLength(JSON.stringify(e.request))<=1048576)));
+  assert.ok(exchanges.filter(e=>e.status===200).every(e=> (e.request.appId==='recipes' && (!e.request.changes.length || e.request.spaceId===family) && e.request.changes.length<=32 && Buffer.byteLength(JSON.stringify(e.request))<=1048576)));
   await tab.close();
   for (const width of [360,390,1280]) {
     await phone.page.setViewportSize({width,height:900});
@@ -345,7 +449,7 @@ try {
     await expect.poll(async()=>(await readLibrary(phone.page)).scope.spaceId).toBe(id);
   }
   await switchTo(otherSpace);
-  await connected(phone.page);
+  await idle(phone.page);
   const alternate = await readLibrary(phone.page);
   assert.equal(alternate.recipes.find(r=>r.id===local.id).name,'Separate recipe');
   assert.equal(alternate.privateNotes[recipe.id],undefined);
@@ -362,7 +466,7 @@ try {
   await expect.poll(async()=>(await readLibrary(pc.page)).phase).toBe('preview');
   assert.deepEqual(records(),previous);
   await pc.page.goto(base+'#/settings/sync');
-  await expect(button(pc.page,'Apply choices and connect')).toBeVisible();
+  await expect(button(pc.page,'Apply recovery choices')).toBeVisible();
   assert.ok(exchanges.some(e=>e.status===409 && e.result.error?.code==='CURSOR_RESET_REQUIRED'));
   // Sessions are revoked only in this disposable SQLite fixture.
   db.prepare('DELETE FROM sessions').run();
@@ -374,6 +478,34 @@ try {
   await expect(pc.page.getByRole('alert')).toContainText('Incorrect household password');
   assert.equal(await pc.page.getByLabel('Household password').inputValue(),'');
   assert.ok(!(JSON.stringify(await readLibrary(pc.page))).includes(password));
+  const expired = await readLibrary(pc.page);
+  await signIn(pc.page);
+  const renewed = await readLibrary(pc.page);
+  assert.deepEqual(renewed.scope,expired.scope);
+  assert.equal(renewed.device,expired.device);
+  assert.deepEqual(renewed.pending,expired.pending);
+  const ambiguous = await device(390,false,true);
+  await expect(ambiguous.page.getByLabel('Shared Space',{exact:true})).toBeVisible();
+  assert.equal((await readLibrary(ambiguous.page)).scope,null);
+  await ambiguous.page.getByLabel('Shared Space',{exact:true}).selectOption(otherSpace);
+  await button(ambiguous.page,'Use this Space').click();
+  await idle(ambiguous.page);
+  assert.equal((await readLibrary(ambiguous.page)).scope.spaceId,otherSpace);
+  // Expiry with an editable bound cookbook retains the exact queued request.
+  await ambiguous.context.setOffline(true);
+  const whileExpired = {...local, id:'queued-while-expired'};
+  await importRecipes(ambiguous.page, [whileExpired]);
+  const queuedBeforeExpiry = await readLibrary(ambiguous.page);
+  db.prepare('DELETE FROM sessions').run();
+  await ambiguous.context.setOffline(false);
+  await ambiguous.page.goto(base+'#/settings/sync');
+  await expect(ambiguous.page.getByLabel('Household password')).toBeVisible();
+  assert.deepEqual((await readLibrary(ambiguous.page)).pending,queuedBeforeExpiry.pending);
+  await signIn(ambiguous.page);
+  await idle(ambiguous.page);
+  assert.deepEqual((await readLibrary(ambiguous.page)).scope,queuedBeforeExpiry.scope);
+  assert.ok(exchanges.some(e=>e.result.acceptedOperationIds?.includes(queuedBeforeExpiry.pending[0].id)));
+  await ambiguous.context.close();
   assert.deepEqual(errors,[]);
   console.log('PASS: packaged site, household auth/cookie reuse/CSRF/expiry, scoped consent, two devices, metadata, offline restart, lost response, conflict resolution, pagination, multi-tab, oversized records, restore pause, cursor reset, responsive assets.');
 } finally {

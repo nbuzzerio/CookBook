@@ -1,3 +1,4 @@
+import { useReloadGuard } from '../../pwa/reload-guard';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { AlertCircle, ArrowRight, ChefHat, Check, Clock3, CookingPot, GitBranch, ListChecks, Thermometer, Utensils } from 'lucide-react';
 import { z } from 'zod';
@@ -36,6 +37,7 @@ export function DinnerTimeline({ recipes, selections, onOpenRecipe }: Props) {
   const pastStarts = plan.recipes.filter((recipe) => recipe.startAt < now);
   const extendsPastServing = plan.events.filter((event) => event.endAt > timing.serveAt);
   const draftChanged = draftTime !== toLocalDinnerInput(timing.serveAt);
+  useReloadGuard(draftChanged);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone.replaceAll('_', ' ');
 
   useEffect(() => {

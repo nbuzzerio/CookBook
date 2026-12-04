@@ -1,3 +1,4 @@
+import { useReloadGuard } from '../../pwa/reload-guard';
 import { useEffect, useId, useRef, useState, type ChangeEvent } from 'react';
 import { AlertCircle, Archive, ArrowDownToLine, ArrowUpFromLine, Check, FileJson, RotateCcw, X } from 'lucide-react';
 import { MAX_BACKUP_BYTES, parseBackup, type CookbookBackup } from '../../domain/backup';
@@ -23,6 +24,7 @@ export function FullBackup({ onExport, onRestore, currentRecipeCount }: Props) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
+  useReloadGuard(reading || restoring || !!backup);
   useEffect(() => { if (backup) previewTitle.current?.focus(); }, [backup]);
 
   function download() {

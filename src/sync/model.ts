@@ -29,6 +29,8 @@ export interface Cookbook {
   directoryCursor?: string | null;
   directoryChecked?: number;
   boundSpace?: Space;
+  paused?: boolean;
+  initialConnection?: boolean;
   pending: Pending[];
   reviews: Record<string, Review>;
   lastSuccess: number;
@@ -44,6 +46,7 @@ export function fresh(): Cookbook {
   return { revision: 0, device: crypto.randomUUID(), scope: null, recipes: structuredClone(sampleRecipes), privateNotes: {}, sharedNotes: {}, shareNotes: [], privateRecipes: [], phase: 'local', remote: {}, staged: {}, awaitingSnapshots: {}, continuation: false, freshPullRequired: false, cursor: null, pending: [], reviews: {}, lastSuccess: 0, retryAt: 0, failures: 0, issue: '', catchUp: false, migrationWarning: '' };
 }
 export function stageAgain(s: Cookbook) {
+  s.initialConnection = false;
   s.staged = {}; s.cursor = null; s.phase = 'staging'; s.catchUp = true; s.lastSuccess = 0;
 }
 export function localValue(s: Cookbook, kind: string, id: string): Value | null {
@@ -179,6 +182,7 @@ export function reconcile(s: Cookbook, recipes: string[], notes: string[], prote
   const oldRemote = s.remote;
   s.remote = {}; s.awaitingSnapshots = {}; s.continuation = false; s.freshPullRequired = false;
   s.phase = 'ready';
+  s.initialConnection = false;
   const priorReviews = s.reviews;
   s.reviews = {};
   for (const p of s.pending) review(s, p.kind, p.recordId, 'Previously queued work needs review before another upload.', s.staged[keyOf(p.kind, p.recordId)] ?? null);

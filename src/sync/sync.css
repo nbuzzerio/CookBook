@@ -23,3 +23,6 @@
 .sync-difference { padding: .6rem .85rem; border-inline-start: 2px solid var(--line); margin-block: .7rem; }
 .sync-difference dt { color: var(--muted); font-size: .8rem; }
 .sync-difference dd { margin: .15rem 0 .5rem; white-space: pre-wrap; }
+.pwa-status { margin-inline-start: auto; display: grid; justify-items: end; gap: .5rem; }
+.pwa-status [role=status] { font-size: .85rem; }
+@media(max-width: 650px) { .pwa-status { margin-inline-start: 0; justify-items: center; } }

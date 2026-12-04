@@ -1,3 +1,4 @@
+import { useReloadGuard } from '../../pwa/reload-guard';
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Check, NotebookPen, Pencil, Plus, Trash2, Undo2 } from 'lucide-react';
 import { SHOPPING_NOTE_LIMIT } from '../../domain/shoppingNotes';
@@ -17,6 +18,7 @@ export function ShoppingNote({ value, onSave, shared, sharedReminder }: Shopping
   const [draft, setDraft] = useState(value);
   const [message, setMessage] = useState('');
   const [removedNote, setRemovedNote] = useState<string | null>(null);
+  useReloadGuard(editing);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const editButtonRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);

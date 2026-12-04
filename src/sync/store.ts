@@ -1,3 +1,4 @@
+import { holdReload } from '../pwa/reload-guard';
 import { z } from 'zod';
 import { sampleRecipes } from '../data';
 import { recipeSchema, type Recipe } from '../domain/schema';
@@ -22,6 +23,11 @@ function database() {
   return opening;
 }
 async function transaction<T>(mode: IDBTransactionMode, work: (tx: IDBTransaction) => Promise<T>) {
+  const release = mode === 'readwrite' ? holdReload() : undefined;
+  try { return await runTransaction(mode, work); }
+  finally { release?.(); }
+}
+async function runTransaction<T>(mode: IDBTransactionMode, work: (tx: IDBTransaction) => Promise<T>) {
   const db = await database();
   const tx = db.transaction(['library', 'recovery'], mode, { durability: 'strict' });
   const done = new Promise<void>((resolve, reject) => {
@@ -43,6 +49,10 @@ function publish(s: Cookbook) {
 }
 const channel = typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('countertop-library-v1') : null;
 channel?.addEventListener('message', () => { void refresh().catch(e => reportStorageWarning(String(e))); });
+export const notifySave = () => channel?.postMessage('local-save');
+export function onPeerSave(listener: () => void) {
+  channel?.addEventListener('message', event => { if (event.data === 'local-save') listener(); });
+}
 export async function refresh() { const s = await transaction('readonly', read); if (s) publish(s); return s; }
 export function rawStorage(): [string, string][] {
   return Object.keys(localStorage).filter(key => key.startsWith(STORAGE_PREFIX)).sort().map(key => [key, localStorage.getItem(key)!]);
@@ -202,7 +212,7 @@ export async function switchLibrary(expected: Cookbook, scope: Scope) {
       const theme = STORAGE_PREFIX + 'theme';
       const forSpace = ([key]: [string, string]) => ![theme, LIBRARY_GENERATION_KEY, RESTORE_JOURNAL_KEY, STORAGE_PREFIX + 'recipes', STORAGE_PREFIX + 'shopping-notes'].includes(key);
       const state = destination?.state ?? fresh();
-      if (!destination) { state.device = previous.device; state.scope = scope; stageAgain(state); }
+      if (!destination) { state.device = previous.device; state.scope = scope; stageAgain(state); state.initialConnection = true; }
       if (!same(state.scope, scope) || state.device !== previous.device) throw new Error('The saved Space binding could not be verified.');
       await request(libraries.put({ state: previous, entries: entries.filter(forSpace) } satisfies Parked, scopeKey(previous.scope)));
       replaceDeviceEntries([...(destination?.entries ?? []), ...entries.filter(([key]) => key === theme)], localStorage, id);

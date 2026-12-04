@@ -17,6 +17,7 @@ import unittest
 import zipfile
 
 import paramiko
+from release_fixture import label_fixture
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "deploy"))
@@ -29,13 +30,16 @@ class Releases(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
+        self.dist = self.root / "dist"
+        shutil.copytree(REPO / "dist", self.dist)
         (self.root / "releases").mkdir()
         self.first = "1" * 40
         self.next = "2" * 40
 
     def package(self, sha):
         path = self.root / "package.zip"
-        pack(REPO / "dist", path, sha)
+        label_fixture(self.dist, sha)
+        pack(self.dist, path, sha)
         return path.read_bytes()
 
     def send(self, sha, data=None, checksum=None, probe=None):
@@ -79,6 +83,7 @@ class Releases(unittest.TestCase):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 dist = Path(tmp) / "dist"
                 shutil.copytree(REPO / "dist", dist)
+                label_fixture(dist, self.next)
                 if fault == "base":
                     page = dist / "index.html"
                     page.write_bytes(page.read_bytes().replace(b"/apps/recipes/", b"/apps/calendar/"))
@@ -110,14 +115,15 @@ class Releases(unittest.TestCase):
                 self.send(self.first)
             self.assertEqual(list(Path(sibling).iterdir()), [])
 
-    def test_optional_webmanifest_requires_a_link_and_countertop_scope(self):
+    def test_webmanifest_requires_a_link_and_countertop_scope(self):
         files = unpack(io.BytesIO(self.package(self.first)), self.first)
-        files["index.html"] = files["index.html"].replace(
-            b"</head>", b'<link rel="manifest" href="./manifest.webmanifest"></head>')
-        files["sw.js"] = files["sw.js"].replace(b"const assets = [", b'const assets = ["./manifest.webmanifest",')
+        self.assertIn(b'rel="manifest"', files["index.html"])
+        manifest = json.loads(files[WEBMANIFEST])
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertTrue({"192x192", "512x512"} <= {icon["sizes"] for icon in manifest["icons"]})
         marker = json.loads(files["release.json"])
         for scope in ("./", "/"):
-            files[WEBMANIFEST] = json.dumps({"scope": scope, "start_url": "./", "icons": [{"src": "./favicon.svg"}]}).encode()
+            files[WEBMANIFEST] = json.dumps(dict(manifest, scope=scope)).encode()
             marker["files"] = {name: digest(data) for name, data in files.items() if name != "release.json"}
             files["release.json"] = json.dumps(marker).encode()
             if scope == "./":

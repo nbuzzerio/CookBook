@@ -1,28 +1,33 @@
+import { useReleaseStatus } from '../pwa/release';
+import { useReloadGuard } from '../pwa/reload-guard';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { activity, afterSave, approve, connect, createHouseholdSpace, loadSpaces, login, logout, resolve, run, selectNote, status, subscribeActivity } from './engine';
+import { activity, afterSave, approve, connect, setPaused, loadSpaces, login, logout, resolve, run, selectNote, status, subscribeActivity } from './engine';
 import { candidate, localValue, shareRecipe, type Cookbook, type Review } from './model';
 import { keyOf, same } from './protocol';
 import { change, downloadJson, recoveryExport, snapshot, subscribe } from './store';
 import './sync.css';
 
 export function SyncButton({ open }: { open: () => void }) {
+  useReleaseStatus();
   useSyncExternalStore(subscribeActivity, activity);
   const s = useSyncExternalStore(subscribe, snapshot);
   const label = status();
   return <div className="sync-header"><button className="btn btn-secondary" title={label} onClick={() => {
-    if (!s.scope || label === 'Attention needed' || label === 'Sign in required') open();
+    if (label === 'Update required') document.querySelector('.pwa-status button')?.scrollIntoView({block:'center'});
+    if (!s.scope || label === 'Attention needed' || label === 'Sync paused' || label === 'Sign in required') open();
     void run(true, true);
-  }}><RefreshCw size={15} aria-hidden="true"/>Sync</button><small aria-live="polite">{s.scope ? label : ''}</small></div>;
+  }}><RefreshCw size={15} aria-hidden="true"/>Sync</button><small aria-live="polite">{label}</small></div>;
 }
 type Action = (fn: () => Promise<unknown>) => void;
 function Preview({ s, act }: { s: Cookbook; act: Action }) {
   const [uploads, setUploads] = useState<string[]>([]);
   const [notes, setNotes] = useState<string[]>([]);
+  useReloadGuard(uploads.length > 0 || notes.length > 0);
   const rows = Object.values(s.staged);
   const locals = s.recipes.filter(r => !s.staged[keyOf('recipe', r.id)]);
   const toggle = (values: string[], id: string) => values.includes(id) ? values.filter(x => x !== id) : [...values, id];
-  return <section><h3>Review this Space</h3>
+  return <section><h3>Review the recovered cookbook</h3>
     <p>{rows.length} shared records downloaded. Exact matches link automatically. Different versions stay available for review.</p>
     <ul>{rows.map(row => {
       const local = localValue(s, row.kind, row.recordId);
@@ -30,8 +35,8 @@ function Preview({ s, act }: { s: Cookbook; act: Action }) {
     })}</ul>
     {locals.length > 0 && <fieldset><legend>Upload selected local recipes</legend>{locals.map(r => <label key={r.id}><input type="checkbox" checked={uploads.includes(r.id)} onChange={() => setUploads(toggle(uploads, r.id))}/>{r.name}</label>)}</fieldset>}
     {Object.keys(s.privateNotes).length > 0 && <fieldset><legend>Share selected personal reminders</legend>{Object.entries(s.privateNotes).map(([id, note]) => <label key={id}><input type="checkbox" checked={notes.includes(id)} onChange={() => setNotes(toggle(notes, id))}/>{s.recipes.find(r => r.id === id)?.name ?? id} · {note}</label>)}</fieldset>}
-    <p>Unselected local recipes and reminders stay private. After connecting, confirmed recipe imports and replacements are shared automatically.</p>
-    <button className="btn btn-primary" onClick={() => act(() => approve(s.revision, uploads, notes))}>Apply choices and connect</button>
+    <p>Unselected local recipes and reminders stay private. Applying your choices resumes sharing after recovery.</p>
+    <button className="btn btn-primary" onClick={() => act(() => approve(s.revision, uploads, notes))}>Apply recovery choices</button>
   </section>;
 }
 function Comparison({ row, s, act }: { row: Review; s: Cookbook; act: Action }) {
@@ -61,12 +66,14 @@ function Comparison({ row, s, act }: { row: Review; s: Cookbook; act: Action }) 
 }
 export function SyncSettings({ onBackup }: { onBackup: () => void }) {
   const s = useSyncExternalStore(subscribe, snapshot);
+  const release = useReleaseStatus();
   const a = useSyncExternalStore(subscribeActivity, activity);
   const [expanded, setExpanded] = useState(location.hash === '#/settings/sync');
   const [password, setPassword] = useState('');
   const [space, setSpace] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  useReloadGuard(busy || !!password || (!!space && space !== s.scope?.spaceId));
   async function act(fn: () => Promise<unknown>) {
     setBusy(true); setError('');
     try { await fn(); } catch (e) { setError(e instanceof Error ? e.message : 'Could not complete this change.'); }
@@ -78,12 +85,12 @@ export function SyncSettings({ onBackup }: { onBackup: () => void }) {
     return () => window.removeEventListener('hashchange', open);
   }, []);
   useEffect(() => {
-    if (expanded && a.signedIn) void loadSpaces().catch(err => setError(String(err)));
-  }, [expanded, a.signedIn]);
-  const chosen = space || s.scope?.spaceId || a.spaces[0]?.id || '';
+    if (expanded && a.signedIn && release === 'current' && s.scope) void loadSpaces().catch(err => setError(String(err)));
+  }, [expanded, a.signedIn, release, s.scope?.spaceId]);
+  const chosen = space || s.scope?.spaceId || '';
   return <details className="data-section card sync-settings" id="advanced-sync" open={expanded} onToggle={e => setExpanded(e.currentTarget.open)}>
     <summary>Advanced sync settings</summary>
-    <p role="status">{status()}{s.lastSuccess > 0 && ' · Last synced ' + new Date(s.lastSuccess).toLocaleString()}</p>
+    <p role="status">{status()} · {s.pending.length} pending {s.pending.length === 1 ? 'change' : 'changes'}{s.lastSuccess > 0 && ' · Last synced ' + new Date(s.lastSuccess).toLocaleString()}</p>
     <fieldset disabled={busy} className="sync-controls">
       <div className="sync-tools"><button className="btn btn-secondary" onClick={() => act(async () => onBackup())}>Save cookbook backup</button>
       <button className="btn btn-secondary" onClick={() => act(async () => downloadJson('countertop-sync-recovery.json', await recoveryExport()))}>Download recovery copies</button></div>
@@ -91,17 +98,19 @@ export function SyncSettings({ onBackup }: { onBackup: () => void }) {
       {!a.signedIn ? <form onSubmit={e => { e.preventDefault(); const entered = password; setPassword(''); void act(() => login(entered)); }}>
         <label>Household password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required/></label><button className="btn btn-primary">Sign in</button>
       </form> : <><p>Signed in to your household. <button className="text-button" onClick={() => act(logout)}>Sign out</button></p>
-      {!s.scope ? <section><h3>Connect a shared Space</h3>
-        {a.spaces.length ? <><label>Shared Space<select value={chosen} onChange={e => setSpace(e.target.value)}>{a.spaces.map(sp => <option key={sp.id} value={sp.id}>{sp.name}</option>)}</select></label>
-        <button className="btn btn-secondary" onClick={() => act(() => connect(chosen))}>Preview shared cookbook</button></> : <><p>No active shared Space is listed.</p><button className="btn btn-secondary" onClick={() => act(createHouseholdSpace)}>Create household Space</button></>}
-      </section> : <section><p>Shared Space · {a.spaces.find(sp => sp.id === s.scope?.spaceId)?.name ?? s.scope.spaceId}</p>
+      <button className="btn btn-secondary" onClick={() => act(() => setPaused(!s.paused))}>{s.paused ? 'Resume sync' : 'Pause sync'}</button>
+      {!s.scope && a.chooseSpace && !s.paused && <section><h3>Choose a shared Space</h3>
+        <label htmlFor="sync-space">Shared Space</label><select id="sync-space" value={chosen} onChange={e => setSpace(e.target.value)}><option value="">Choose a Space</option>{a.spaces.map(sp => <option key={sp.id} value={sp.id}>{sp.name}</option>)}</select>
+        <button className="btn btn-secondary" disabled={!chosen || release !== 'current'} onClick={() => act(() => connect(chosen))}>Use this Space</button>
+      </section>}
+      {s.scope && <section><p>Shared Space · {s.boundSpace?.name ?? s.scope.spaceId}</p>
         {a.spaces.some(sp => sp.id !== s.scope?.spaceId) && <details><summary>Change Space</summary>
           <p>This device keeps each Space’s cookbook, queued changes, notes and cooking progress separately. Returning to a Space resumes its queue.</p>
           <label>Destination Space<select value={chosen} onChange={e => setSpace(e.target.value)}>{a.spaces.map(sp => <option key={sp.id} value={sp.id}>{sp.name}</option>)}</select></label>
-          <button className="btn btn-secondary" disabled={chosen === s.scope.spaceId} onClick={() => act(async () => { location.hash='/settings/sync'; await connect(chosen, s); setSpace(''); })}>Switch cookbook Space</button>
+          <button className="btn btn-secondary" disabled={s.paused || release !== 'current' || chosen === s.scope.spaceId} onClick={() => act(async () => { location.hash='/settings/sync'; await connect(chosen, s); setSpace(''); })}>Switch cookbook Space</button>
         </details>}</section>}</>}
       {s.phase === 'staging' && <p>Downloading the Space for comparison. Local changes are safe.</p>}
-      {a.signedIn && s.phase === 'preview' && <Preview key={s.revision} s={s} act={act}/>}
+      {a.signedIn && !s.initialConnection && s.phase === 'preview' && <Preview key={s.revision} s={s} act={act}/>}
       {s.phase === 'ready' && <>
         {Object.values(s.reviews).map(row => <Comparison key={row.generation} s={s} row={row} act={act}/>)}
         {s.privateRecipes.length > 0 && <section><h3>Recipes kept on this device</h3>{s.recipes.filter(r => s.privateRecipes.includes(r.id)).map(r => <button key={r.id} className="btn btn-secondary" onClick={() => act(async () => {
@@ -113,7 +122,7 @@ export function SyncSettings({ onBackup }: { onBackup: () => void }) {
         {Object.entries({...s.sharedNotes,...s.privateNotes}).some(([id]) => !s.recipes.some(r => r.id === id)) &&
           <section><h3>Reminders for missing recipes</h3>{Object.entries({...s.sharedNotes,...s.privateNotes}).filter(([id]) => !s.recipes.some(r => r.id === id)).map(([id,note]) => <p key={id}>{id} · {note}</p>)}</section>}
         <fieldset><legend>Share edits to these shopping reminders</legend><p>Turning sharing off keeps future edits on this device. The last shared reminder stays in the Space.</p>
-          {s.recipes.map(r => <label key={r.id}><input type="checkbox" checked={s.shareNotes.includes(r.id)} onChange={e => { const checked = e.target.checked; void act(() => selectNote(r.id, checked, s.revision)); }}/>{r.name}</label>)}
+          {s.recipes.map(r => <label key={r.id}><input type="checkbox" checked={s.shareNotes.includes(r.id)} onChange={e => { const checked = e.target.checked; void act(() => selectNote(r.id, checked, s)); }}/>{r.name}</label>)}
         </fieldset>
       </>}
       {(error || a.error || s.issue) && <p role="alert">{error || a.error || s.issue}</p>}

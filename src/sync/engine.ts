@@ -1,12 +1,14 @@
 import { ApiError, SyncApi } from './api';
+import { checkRelease, releaseStatus } from '../pwa/release';
+import { discover } from './space';
 import { applyPage, exchangeRequest, reconcile, resolveReview, shareNote, stageAgain, type Review } from './model';
 import { same, spaceSchema, type Space } from './protocol';
 import { RESTORE_JOURNAL_KEY } from '../storage/backup';
-import { change, hasProgress, refresh, snapshot, switchLibrary, syncLock } from './store';
+import { assertLibrary, change, hasProgress, notifySave, onPeerSave, refresh, snapshot, switchLibrary, syncLock } from './store';
 
 const api = new SyncApi();
 const sessionChannel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('household-session');
-let info = { working: false, signedIn: false, signedOut: false, error: '', spaces: [] as Space[], offline: !navigator.onLine };
+let info = { working: false, signedIn: false, signedOut: false, error: '', chooseSpace: false, spaces: [] as Space[], offline: !navigator.onLine };
 const listeners = new Set<() => void>();
 export const activity = () => info;
 export const subscribeActivity = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
@@ -15,14 +17,22 @@ function update(patch: Partial<typeof info> = {}) {
   listeners.forEach(fn => fn());
 }
 let active: Promise<void> | undefined;
+type Wake = { force: boolean; checkSession: boolean };
+let nextWake: Wake | undefined;
 let scheduled: ReturnType<typeof setTimeout>;
-export function afterSave() { clearTimeout(scheduled); scheduled = setTimeout(() => void run(), 180); }
+function scheduleSave() {
+  clearTimeout(scheduled);
+  const s = snapshot();
+  const retry = Math.max(s?.retryAt || 0, s?.rateLimitUntil || 0, authRetryAt);
+  scheduled = setTimeout(() => void run(true), Math.max(180, retry - Date.now() + 25));
+}
+export function afterSave() { notifySave(); scheduleSave(); }
 let authRetryAt = 0;
 function message(error: unknown) {
   return error instanceof SyntaxError ? 'The sync service is unavailable at this address.' : error instanceof Error ? error.message : 'Could not reach the sync service.';
 }
 async function refreshDirectory(spaceId: string) {
-  while (true) {
+  while (!snapshot().paused) {
     const cursor = snapshot().directoryCursor ?? null;
     try {
       const page = await api.directoryChanges(cursor);
@@ -43,46 +53,77 @@ async function refreshDirectory(spaceId: string) {
     }
   }
 }
+async function bind(space: Space, owner: string) {
+  await change(s => {
+    if (s.paused || s.scope) return;
+    s.scope = { appId: 'recipes', spaceId: space.id, owner };
+    s.boundSpace = space;
+    stageAgain(s);
+    s.initialConnection = true;
+  }, 'Before connecting this cookbook');
+  update({ chooseSpace: false });
+}
+function firstConnection(s: ReturnType<typeof snapshot>) {
+  // Older in-progress initial connections predate the explicit phase marker.
+  return s.initialConnection ?? (!s.restoreId && !s.pending.length && !Object.keys(s.remote).length && !Object.keys(s.reviews).length);
+}
 async function pass(force: boolean, checkSession: boolean) {
   if (!navigator.onLine) { update(); return; }
   await syncLock(async () => {
     let s = await refresh();
     if (!s || (s.rateLimitUntil ?? 0) > Date.now() || (!force && document.hidden) || (s.retryAt > Date.now() && !checkSession) || authRetryAt > Date.now()) return;
-    if (!s.scope && !checkSession && !force) return;
     if (localStorage.getItem(RESTORE_JOURNAL_KEY) !== null) {
       update({ error: 'Reload to recover the interrupted cookbook restore.' });
       return;
     }
     update({ working: true, error: '' });
     try {
+      const currentRelease = await checkRelease();
       if (!api.session || checkSession) await api.restore();
       update();
-      if (!s.scope) return;
+      if (!currentRelease || snapshot().paused) return;
+      if (!s.scope) {
+        const { space, choices } = await discover(api, api.session!.principalId, s.device, () => !!snapshot().paused);
+        if (choices) { update({ chooseSpace: true, spaces: choices }); return; }
+        if (!space || snapshot().paused) return;
+        await bind(space, api.session!.principalId);
+        s = snapshot();
+        if (!s.scope) return;
+      }
       if (api.session!.principalId !== s.scope.owner) throw new Error('Sign in with the household that owns this Space.');
       if (checkSession || !s.directoryChecked || Date.now() - s.directoryChecked >= 60000) {
         await refreshDirectory(s.scope.spaceId);
         s = snapshot();
       }
       if (!s.boundSpace || s.boundSpace.archived || s.boundSpace.kind !== 'shared') throw new Error('This Space is unavailable for sharing. Choose an active shared Space.');
-      if (s.phase === 'preview') return;
       for (let i = 0; i < 16; i++) {
+        const latest = await refresh();
+        if (!latest || latest.paused) return;
+        s = latest;
+        if (s.phase === 'preview') {
+          if (!firstConnection(s)) return;
+          await change(state => {
+            if (!state.paused) reconcile(state, state.recipes.map(r => r.id).filter(id => !state.privateRecipes.includes(id)), [], hasProgress);
+          }, 'Before initial household reconciliation');
+          continue;
+        }
         const req = exchangeRequest(s);
         try {
           const page = await api.exchange(req);
           await change(state => applyPage(state, req, page, hasProgress));
           s = snapshot();
-          if (s.phase === 'preview' || (s.phase === 'ready' && !s.catchUp && !exchangeRequest(s).changes.length)) return;
+          if (s.phase === 'ready' && !s.catchUp && !exchangeRequest(s).changes.length) return;
         } catch (err) {
           if (!(err instanceof ApiError && err.code === 'CURSOR_RESET_REQUIRED')) throw err;
           await change(stageAgain, 'Before downloading replacement history');
           s = snapshot();
         }
       }
-      afterSave();
+      scheduleSave();
     } catch (error) {
       const reason = message(error);
       if (error instanceof ApiError && error.retryAfter) authRetryAt = Date.now() + error.retryAfter;
-      if (s.scope) {
+      if (s.scope && !snapshot().paused) {
         await change(state => {
           state.issue = reason; state.failures++;
           if (error instanceof ApiError && error.status === 429) state.rateLimitUntil = Date.now() + (error.retryAfter || 1000);
@@ -97,10 +138,17 @@ async function pass(force: boolean, checkSession: boolean) {
     }
   });
 }
-export async function run(force = false, checkSession = false): Promise<void> {
-  if (active) { await active; if (force) await run(true, checkSession); return; }
-  active = pass(force, checkSession).catch(err => update({ error: message(err) })).finally(() => { active = undefined; update({ working: false }); });
-  await active;
+export function run(force = false, checkSession = false): Promise<void> {
+  nextWake = { force: force || !!nextWake?.force, checkSession: checkSession || !!nextWake?.checkSession };
+  active ??= drain().finally(() => { active = undefined; update({ working: false }); });
+  return active;
+}
+async function drain() {
+  while (nextWake) {
+    const wake = nextWake;
+    nextWake = undefined;
+    await pass(wake.force, wake.checkSession).catch(err => update({ error: message(err) }));
+  }
 }
 export async function loadSpaces() {
   if (!api.session) await api.restore();
@@ -109,10 +157,10 @@ export async function loadSpaces() {
 export async function login(password: string) {
   if (Date.now() < authRetryAt) throw new Error('Please wait before trying the household password again.');
   try {
-    await api.login(password);
+    await syncLock(() => api.login(password));
     sessionChannel?.postMessage('changed');
-    await loadSpaces();
-    if (snapshot().scope) { await change(s => { s.retryAt = 0; }); await run(true); }
+    if (snapshot().scope) await change(s => { s.retryAt = 0; });
+    await run(true, true);
   } catch (err) {
     if (err instanceof ApiError) authRetryAt = Date.now() + err.retryAfter;
     throw err;
@@ -121,27 +169,16 @@ export async function login(password: string) {
 export async function logout() {
   await syncLock(() => api.logout());
   sessionChannel?.postMessage('changed');
-  update({ spaces: [], error: '' });
+  update({ spaces: [], chooseSpace: false, error: '' });
 }
-export async function createHouseholdSpace() {
-  await syncLock(async () => {
-    await loadSpaces();
-    if (info.spaces.length) return;
-    // Stable across devices and lost responses for this owner's initial shared Space.
-    const seed = new TextEncoder().encode('countertop:household-space:' + api.session!.principalId);
-    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', seed)).slice(0, 16);
-    hash[6] = (hash[6] & 15) | 0x40;
-    hash[8] = (hash[8] & 63) | 0x80;
-    const hex = Array.from(hash, b => b.toString(16).padStart(2, '0')).join('');
-    const id = [hex.slice(0,8), hex.slice(8,12), hex.slice(12,16), hex.slice(16,20), hex.slice(20)].join('-');
-    try { await api.call('/spaces', { id, name: 'Household', kind: 'shared' }); }
-    catch (err) { if (!(err instanceof ApiError && err.code === 'ID_EXISTS')) throw err; }
-    await loadSpaces();
-    if (!info.spaces.length) throw new Error('The household Space is archived. Choose an active Space in the service directory.');
-  });
+export async function setPaused(paused: boolean) {
+  await change(s => { s.paused = paused; s.retryAt = 0; });
+  if (!paused) await run(true, true);
 }
 export async function connect(id: string, expected = snapshot()) {
   await syncLock(async () => {
+    if (!await checkRelease() || snapshot().paused) throw new Error('Resume sync on the current release to choose a Space.');
+    await api.restore();
     await loadSpaces();
     const space = info.spaces.find(item => item.id === id);
     if (!space || !api.session) throw new Error('Choose an active shared Space.');
@@ -150,10 +187,8 @@ export async function connect(id: string, expected = snapshot()) {
       await switchLibrary(expected, scope);
       return;
     }
-    await change(s => {
-      if (s.scope && !same(s.scope, scope)) throw new Error('The active Space changed. Review the selected Space again.');
-      if (!s.scope) { s.scope = scope; s.boundSpace = space; stageAgain(s); }
-    }, 'Before connecting this cookbook');
+    if (snapshot().scope && !same(snapshot().scope, scope)) throw new Error('The active Space changed. Review the selected Space again.');
+    if (!snapshot().scope) await bind(space, scope.owner);
   });
   await run(true);
 }
@@ -168,9 +203,11 @@ export async function resolve(displayed: Review, choice: 'local' | 'server' | 'q
   await syncLock(() => change(s => resolveReview(s, displayed, choice), 'Before resolving ' + displayed.kind + ' ' + displayed.id));
   await run(true);
 }
-export async function selectNote(id: string, sharing: boolean, revision: number) {
+export async function selectNote(id: string, sharing: boolean, expected: ReturnType<typeof snapshot>) {
   await change(s => {
-    if (s.revision !== revision) throw new Error('The note changed. Review it again.');
+    assertLibrary(s, expected);
+    if (s.shareNotes.includes(id) !== expected.shareNotes.includes(id) || s.privateNotes[id] !== expected.privateNotes[id] ||
+        s.sharedNotes[id] !== expected.sharedNotes[id] || !s.recipes.some(r => r.id === id)) throw new Error('The note changed. Review it again.');
     if (sharing) shareNote(s, id);
     else {
       s.shareNotes = s.shareNotes.filter(x => x !== id);
@@ -180,19 +217,34 @@ export async function selectNote(id: string, sharing: boolean, revision: number)
   afterSave();
 }
 export function startSync() {
-  const foreground = () => { if (!document.hidden) void run(false, true); };
+  onPeerSave(scheduleSave);
+  let followUp: ReturnType<typeof setTimeout>;
+  const foreground = () => {
+    if (document.hidden) return;
+    void run(false, true);
+    clearTimeout(followUp);
+    followUp = setTimeout(() => {
+      if (api.session && !snapshot()?.paused && !document.hidden) void run();
+    }, 2500);
+  };
+  window.addEventListener('focus', foreground);
+  window.addEventListener('pageshow', foreground);
   window.addEventListener('online', foreground);
   window.addEventListener('offline', () => update());
   document.addEventListener('visibilitychange', foreground);
   sessionChannel?.addEventListener('message', () => void run(true, true));
-  setInterval(() => { if (snapshot()?.scope && !document.hidden) void run(); }, 60000);
-  void run(false, true);
+  setInterval(() => { if (!document.hidden) void run(false, true); }, 60000);
+  foreground();
 }
 export function status() {
   const s = snapshot();
+  if (s.paused) return 'Sync paused';
+  if (releaseStatus() === 'outdated') return 'Update required';
   if (info.offline) return 'Offline';
   if (info.working) return 'Syncing';
   if (info.signedOut) return 'Sign in required';
+  if (releaseStatus() === 'unavailable') return 'Release check unavailable';
+  if (!s.scope && info.chooseSpace) return 'Choose a Space';
   if (s.issue || info.error || Object.keys(s.reviews).length || s.phase === 'preview') return 'Attention needed';
   if (!s.scope) return 'Device only';
   if (s.pending.length || s.catchUp || !s.lastSuccess) return 'Changes pending';

@@ -7,7 +7,7 @@ export function parseRecipeImport(text: string): Recipe[] {
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error('This is not valid JSON. Check for missing commas, unmatched quotes, or an incomplete file.'); }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected a recipe object or a collection with schemaVersion and recipes.');
-  if (!('schemaVersion' in value) || value.schemaVersion !== 1) throw new Error('Unsupported or missing schemaVersion. Countertop v0.1 supports schemaVersion: 1.');
+  if (!('schemaVersion' in value) || value.schemaVersion !== 1) throw new Error('Unsupported or missing schemaVersion. Countertop supports schemaVersion: 1.');
   const isCollection = 'recipes' in value && !('id' in value);
   const parsed = isCollection ? recipeCollectionSchema.safeParse(value) : recipeSchema.safeParse(value);
   if (!parsed.success) {

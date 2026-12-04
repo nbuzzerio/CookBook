@@ -120,7 +120,9 @@ def pack(directory, archive, commit):
         if path.is_dir():
             continue
         name = path.relative_to(directory).as_posix()
-        require(path.is_file() and allowed(name) and name != "release.json", f"unaccounted dist file: {name}")
+        require(path.is_file() and allowed(name), f"unaccounted dist file: {name}")
+        if name == "release.json":
+            continue
         files[name] = path.read_bytes()
     # All unbundled data must match the reviewed public source byte for byte.
     public = Path(__file__).resolve().parents[1] / "public"
@@ -133,6 +135,8 @@ def pack(directory, archive, commit):
         require(path.resolve() == public / name and files.get(name) == path.read_bytes(), f"missing or altered {name}")
     marker = {"app": "recipes", "base": BASE, "commit": commit,
               "files": {name: digest(data) for name, data in files.items()}}
+    require(json.loads((directory / "release.json").read_bytes()) == marker,
+            "build marker differs from the requested commit or the verified files")
     files["release.json"] = json.dumps(marker, sort_keys=True).encode() + b"\n"
     validate(files, commit)
     with zipfile.ZipFile(archive, "w") as output:

@@ -89,13 +89,13 @@ export class SyncApi {
       changes: z.array(z.object({ entityType: z.string(), value: z.unknown() })),
     }).parse(await this.call('/common/changes', { protocolVersion: 1, cursor, limit: 100 }));
   }
-  async spaces(): Promise<Space[]> {
+  async spaces(includeArchived = false): Promise<Space[]> {
     const spaces: Space[] = [];
     let after: string | null = null;
     do {
       const url: string = '/spaces?limit=100' + (after ? '&after=' + encodeURIComponent(after) : '');
       const page = z.object({ items: z.array(spaceSchema), hasMore: z.boolean(), after: z.string().nullable() }).parse(await this.call(url));
-      spaces.push(...page.items.filter(space => space.kind === 'shared' && !space.archived));
+      spaces.push(...page.items.filter(space => space.kind === 'shared' && (includeArchived || !space.archived)));
       if (page.hasMore && (!page.after || after === page.after)) throw new Error('Invalid Space directory page.');
       after = page.hasMore ? page.after : null;
     } while (after);
