@@ -49,7 +49,7 @@ describe('full cookbook backup format', () => {
     expect(() => parseBackup('{broken')).toThrow('not valid JSON');
     expect(() => parseBackup(JSON.stringify(recipe))).toThrow('Recipe-only JSON');
     expect(() => parseBackup(JSON.stringify({ ...fixture(), version: 2 }))).toThrow('backup version');
-    expect(() => parseBackup('é'.repeat(MAX_BACKUP_BYTES / 2 + 1))).toThrow('4 MB');
+    expect(() => parseBackup('é'.repeat(MAX_BACKUP_BYTES / 2 + 1))).toThrow('16 MB');
   });
 
   it('rejects invalid fields with useful paths and refuses unknown backup fields', () => {

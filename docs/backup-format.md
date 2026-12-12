@@ -10,14 +10,28 @@ A restore replaces all Countertop data in this browser; it does not merge collec
 - Favorites and appearance preference
 - Serving choices and selected shopping recipes
 - Personal shopping notes
-- Shopping item completion and hidden purchased items
+- Shopping trips, manual additions, department choices, purchase adjustments, purchased and hidden items, and private staples
 - Per-recipe ingredient checks
 - Saved cooking sessions, completed steps, selected step, and independent timers
 - Dinner serving date and time
 
 Images are referenced by path or URL, not embedded. Bundle custom local images with the deployed app when moving to another device. Temporary UI state, such as search terms, unsaved note drafts, focus mode, sound permission, and screen wake lock, is not backed up. Progress is read from saved browser storage; changes that failed to save may be missing. Unreadable saved progress stops a full export with a useful error; recipe-only export is still available.
 
-## Version 1 structure
+## Current format (version 2)
+
+The app exports version 2. The file has the same envelope and non-shopping fields shown below. The old `shoppingPlan` and `shoppingChecklist` arrays must be empty. Instead, `state.trips` contains three required fields.
+
+| Field | Contents |
+| --- | --- |
+| `local` | The private trip with its original ingredient snapshots, serving choices, manual groceries and row adjustments. A snapshot can survive deletion of its library recipe. |
+| `copies` | Independent copies of the current household trip, if present, and any earlier copies restored from files. |
+| `staples` | Private reusable groceries and their preferred amounts and departments. |
+
+See the [trip schema](../src/domain/trip.ts). The reader rejects conflicting formats, unrecognized trip fields, duplicate source IDs, orphan marks and incompatible adjustments before changing storage. The UTF-8 size limit is 16 MiB to accommodate ingredient snapshots, with the existing 2 MiB recipe collection limit. Keep the file private.
+
+All restored trips start private. Use **Shopping list → Trip options → Open private backup copy** to swap a saved copy with the current private list. A backup conveys no permission to publish a trip. A previously connected cookbook still requires Space reconciliation. Its earlier queue is retained for review separately.
+
+## Legacy format (version 1)
 
 The executable schema and inferred TypeScript types are in [`src/domain/backup.ts`](../src/domain/backup.ts). Full backups use a different format from recipe imports:
 
@@ -41,7 +55,7 @@ The executable schema and inferred TypeScript types are in [`src/domain/backup.t
 }
 ```
 
-This is a valid empty cookbook backup. Download a full backup from the app for a complete example with your recipes and progress. All fields are required. The file limit is 4 MB; the recipe collection within it retains its 2 MB and 500-recipe limits. Unsupported versions, malformed values, duplicate IDs, orphan references, embedded images, and unknown backup envelope fields are rejected before storage changes. Compatible recipe metadata is retained.
+This remains a valid empty cookbook backup. The reader accepts version 1 files with all original fields and migrates their shopping plans and checks into private trips. It preserves the original version 1 file with a populated plan in recovery copies. Unsupported versions, malformed values, duplicate IDs, orphan references, embedded images, and unknown backup envelope fields are rejected before storage changes. Compatible recipe metadata is retained.
 
 `favorites` contains recipe IDs. `shoppingPlan` contains `{ "recipeId": "...", "servings": 4 }` entries. `servings`, `shoppingNotes`, `ingredientChecks`, and `sessions` are keyed by recipe ID. Ingredient checks contain ingredient IDs, and session step/timer references must match that recipe. Shopping completion keys describe the exact ingredient identities, units, and quantities; use app-generated values. `dinnerTiming`, if present, is `{ "serveAt": 1793966400000 }` with an absolute Unix timestamp in milliseconds.
 
@@ -53,4 +67,4 @@ Restore stores a temporary rollback journal in localStorage before changing appl
 
 Recipe-only JSON remains the format for importing or sharing individual recipes and recipe collections. Personal annotations and progress are included only in full backups.
 
-The portable V1 file represents the active cookbook and valid linked progress. Advanced sync settings also offer a versioned recovery download containing raw local storage, archived copies, inactive Spaces, queued operations and raw shared snapshots. It is intended for manual recovery. Keep it private.
+Portable backups represent the current cookbook and its progress. Advanced sync settings also offer a versioned recovery download containing raw local storage, archived copies, inactive Spaces, queued operations and raw shared snapshots. It is intended for manual recovery. Keep it private.

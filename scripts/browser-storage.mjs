@@ -20,7 +20,7 @@ export async function setRestoreFixture(page, other) {
       const tx = db.transaction('library', 'readwrite');
       const store = tx.objectStore('library');
       const r = store.get('current');
-      r.onsuccess = () => store.put({ ...r.result, revision: r.result.revision + 1, recipes: [{ ...recipe, name: 'My changed collection' }], privateNotes: { [recipe.id]: 'This will be replaced.' } }, 'current');
+      r.onsuccess = () => store.put({ ...r.result, revision: r.result.revision + 1, localTrip: { tripId: crypto.randomUUID(), selections: [], manual: [], marks: [] }, recipes: [{ ...recipe, name: 'My changed collection' }], privateNotes: { [recipe.id]: 'This will be replaced.' } }, 'current');
       tx.oncomplete = () => { db.close(); resolve(); }; tx.onerror = () => reject(tx.error);
     };
   }), other);

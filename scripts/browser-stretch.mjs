@@ -92,6 +92,7 @@ await page.getByRole('button',{name:'Add to shopping list',exact:true}).click();
 await page.goto(`${base}#/recipe/${secondRecipe.id}/overview`);
 await page.getByRole('button',{name:'Add to shopping list',exact:true}).click();
 await page.goto(`${base}#/shopping`);
+if (await page.locator('.trip-plan-toggle').getAttribute('aria-expanded') === 'false') await page.locator('.trip-plan-toggle').click();
 await page.getByRole('link',{name:'Time this dinner',exact:true}).click();
 await page.locator('.dinner-page').waitFor();
 for(const width of [360,390,600,768,1024,1440]){
@@ -109,7 +110,9 @@ await page.reload();
 await expect(targetInput).toHaveValue('2031-01-01T00:30');
 await page.goto(`${base}#/shopping`);
 await page.emulateMedia({media:'print'});
-await expect(page.locator('.shopping-category').first()).toBeVisible();
+await expect(page.locator('.trip-print')).toBeVisible();
+await expect(page.locator('.trip-print')).toContainText('PRODUCE');
+await expect(page.locator('.shopping-groceries')).toBeHidden();
 await expect(page.locator('.recipe-print-sheet')).toHaveCount(0);
 await page.emulateMedia({media:'screen'});
 await page.goto(`${base}#/settings`);

@@ -6,7 +6,9 @@ import { parseBackup, serializeBackup, type CookbookBackup } from '../domain/bac
 import { shoppingNotesSchema } from '../domain/shoppingNotes';
 import { recoverInterruptedRestore, LIBRARY_GENERATION_KEY, RESTORE_JOURNAL_KEY, replaceDeviceEntries, restoreFullBackup, RestoreRecoveryRequired } from '../storage/backup';
 import { reportStorageWarning, STORAGE_PREFIX } from '../storage/persistence';
-import { editRecipes, fresh, stageAgain, type Cookbook, type Scope } from './model';
+import { readLegacyTrip } from '../storage/tripMigration';
+import { migrateTrip } from '../domain/trip';
+import { editRecipes, fresh, recognizeLegacyTrip, stageAgain, type Cookbook, type Scope } from './model';
 import { same } from './protocol';
 
 const request = <T,>(r: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
@@ -60,12 +62,13 @@ export function rawStorage(): [string, string][] {
 function protectCopy(tx: IDBTransaction, reason: string, state: Cookbook) {
   tx.objectStore('recovery').add({ reason, state: structuredClone(state), entries: rawStorage(), savedAt: Date.now() }, crypto.randomUUID());
 }
-export async function change(work: (s: Cookbook) => void, archive?: string) {
+export async function change(work: (s: Cookbook) => void, archive?: string, legacyRestore?: CookbookBackup) {
   const s = await transaction('readwrite', async tx => {
     const state = await read(tx);
     if (!state) throw new Error('Local storage is unavailable. Reopen Countertop before saving.');
     if (localStorage.getItem(RESTORE_JOURNAL_KEY) !== null) throw new RestoreRecoveryRequired('Reload to recover the interrupted cookbook restore.');
     if (archive) protectCopy(tx, archive, state);
+    if (legacyRestore) tx.objectStore('recovery').add({ reason: 'Original shopping list from v1 backup', backup: legacyRestore, savedAt: Date.now() }, crypto.randomUUID());
     work(state);
     state.revision++;
     await request(tx.objectStore('library').put(state, 'current'));
@@ -78,8 +81,17 @@ export const syncLock = async <T,>(fn: () => Promise<T>) => {
   return navigator.locks.request('countertop-sync-v1', fn);
 };
 export function hasProgress(id: string) {
-  const plan = localStorage.getItem(STORAGE_PREFIX + 'shopping-plan');
-  return !!(localStorage.getItem(STORAGE_PREFIX + 'session:' + id) || localStorage.getItem(STORAGE_PREFIX + 'ingredients:' + id) || plan?.includes(JSON.stringify(id)));
+  const selected = [current.localTrip, current.usingShared && current.sharedTrip].some(trip => trip && trip.selections.some(entry => entry.recipeId === id));
+  return selected || !!(localStorage.getItem(STORAGE_PREFIX + 'session:' + id) || localStorage.getItem(STORAGE_PREFIX + 'ingredients:' + id));
+}
+function upgradeTrip(s: Cookbook, entries: [string, string][]) {
+  const { trip, warning } = readLegacyTrip(s.recipes, entries);
+  s.localTrip = trip;
+  s.sharedTrip = null;
+  s.usingShared = false;
+  s.staples = [];
+  recognizeLegacyTrip(s);
+  s.migrationWarning = [s.migrationWarning, warning].filter(Boolean).join(' ');
 }
 type Migration = { entries: [string, string][]; samples: Recipe[]; format: 'countertop-migration'; version: 1 };
 function migrate(copy: Migration) {
@@ -114,13 +126,37 @@ function migrate(copy: Migration) {
     catch { problems.push('shopping notes'); }
   }
   if (problems.length) s.migrationWarning = 'Some saved ' + problems.join(' and ') + ' could not be read. The original storage is retained. Download the migration copy in Advanced sync settings for recovery.';
+  upgradeTrip(s, copy.entries);
   return s;
 }
 export async function initialize() {
   const init = async () => {
     const existing = await refresh();
     if (recoverInterruptedRestore(undefined, existing?.restoreId) === 'failed') throw new RestoreRecoveryRequired();
-    if (existing) return;
+    if (existing) {
+      // The field and recovery copy commit together. A retry after an abort sees the original state.
+      if (!Object.hasOwn(existing, 'localTrip')) {
+        await transaction('readwrite', async tx => {
+          const state = await read(tx);
+          if (!state || Object.hasOwn(state, 'localTrip')) return;
+          protectCopy(tx, 'Before shopping trip migration', state);
+          // Invalidate the generation captured by pre-upgrade localStorage
+          // editors before reading the plan. Even on abort, a stale tab must
+          // reopen before writing. No user data or restore ID changes here.
+          try { localStorage.setItem(LIBRARY_GENERATION_KEY, crypto.randomUUID()); }
+          catch {
+            // IndexedDB can still be available when localStorage is full.
+            state.migrationWarning += ' Close any older Countertop tabs. Browser storage could not disable edits to the previous shopping list.';
+          }
+          upgradeTrip(state, rawStorage());
+          state.revision++;
+          await request(tx.objectStore('library').put(state, 'current'));
+        });
+        await refresh();
+        channel?.postMessage('changed');
+      }
+      return;
+    }
     let entries: [string, string][];
     try { entries = rawStorage(); }
     catch {
@@ -212,6 +248,10 @@ export async function switchLibrary(expected: Cookbook, scope: Scope) {
       const theme = STORAGE_PREFIX + 'theme';
       const forSpace = ([key]: [string, string]) => ![theme, LIBRARY_GENERATION_KEY, RESTORE_JOURNAL_KEY, STORAGE_PREFIX + 'recipes', STORAGE_PREFIX + 'shopping-notes'].includes(key);
       const state = destination?.state ?? fresh();
+      if (destination && !Object.hasOwn(state, 'localTrip')) {
+        await request(tx.objectStore('recovery').add({ ...destination, reason: 'Before parked shopping trip migration', savedAt: Date.now() }, crypto.randomUUID()));
+        upgradeTrip(state, destination.entries);
+      }
       if (!destination) { state.device = previous.device; state.scope = scope; stageAgain(state); state.initialConnection = true; }
       if (!same(state.scope, scope) || state.device !== previous.device) throw new Error('The saved Space binding could not be verified.');
       await request(libraries.put({ state: previous, entries: entries.filter(forSpace) } satisfies Parked, scopeKey(previous.scope)));
@@ -222,6 +262,7 @@ export async function switchLibrary(expected: Cookbook, scope: Scope) {
       return state;
     });
     publish(next); channel?.postMessage('changed');
+    if (next.migrationWarning) reportStorageWarning(next.migrationWarning);
   }));
 }
 export async function replaceFromBackup(input: CookbookBackup) {
@@ -233,9 +274,18 @@ export async function replaceFromBackup(input: CookbookBackup) {
       restoreFullBackup(backup, localStorage, id);
       s.restoreId = id;
       s.recipes = backup.state.recipes; s.privateNotes = backup.state.shoppingNotes;
+      const { trips, shoppingPlan, shoppingChecklist } = backup.state;
+      const { trip, warning } = trips ? { trip: trips.local, warning: '' } : migrateTrip(s.recipes, shoppingPlan, shoppingChecklist);
+      s.localTrip = trip;
+      s.staples = trips?.staples ?? [];
+      s.restoredTrips = trips?.copies ?? [];
+      s.sharedTrip = null;
+      s.usingShared = false;
+      s.migrationWarning = warning;
       s.sharedNotes = {}; s.shareNotes = []; s.privateRecipes = [];
       if (s.scope) stageAgain(s);
-    }, 'Before full cookbook replacement');
+    }, 'Before full cookbook replacement', backup.version === 1 && backup.state.shoppingPlan.length ? backup : undefined);
   });
   if (navigator.locks) await syncLock(() => navigator.locks.request('countertop-restore-v1', apply)); else await apply();
+  if (snapshot().migrationWarning) reportStorageWarning(snapshot().migrationWarning);
 }

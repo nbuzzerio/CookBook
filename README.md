@@ -1,4 +1,4 @@
-# Countertop v0.1
+# Countertop
 
 A personal cookbook for the kitchen counter: an editorial recipe library, ingredient checklist, parallel cooking timeline, guided cooking session, and combined shopping list. Everything runs in the browser. No backend, accounts, API keys, analytics, or external data services are required.
 
@@ -29,12 +29,13 @@ For development with a separate **loopback** Personal Sync Service on port 4317,
 ## Use your cookbook
 
 - **Library:** search titles, descriptions, ingredient names, and tags; filter categories or favorites. Three complete dinner recipes are available on first launch.
-- **Recipe:** switch between Overview, Ingredients, Timeline, and Cook. Changing servings scales original numerical ingredient quantities and updates an existing shopping selection. Cooking temperatures and times stay fixed.
+- **Recipe:** switch between Overview, Ingredients, Timeline, and Cook. Changing servings scales original numerical ingredient quantities and updates a matching private selection. Update a household selection explicitly. Cooking temperatures and times stay fixed.
 - **Ingredients:** gather the meal’s components with large checkboxes and a saved progress count.
 - **Timeline:** scan relative start times, named cooking tracks, durations, overlapping activities, temperature targets, and doneness guidance.
 - **Cook:** start/pause/resume a session, jump to any step, mark steps complete, and run several independent timers. Timers start explicitly and continue independently if the session clock is paused. Refresh restores session and timer state.
-- **Shopping list:** add recipes from their detail pages, adjust servings, collect compatible ingredients by grocery category, check items off, hide purchased items, reset, copy, or print.
-- **Personal shopping notes:** in a recipe’s Overview, choose **Add note** near the shopping-list action. Keep a plain-text reminder of up to 500 characters, such as a preferred brand. Notes appear beside their recipes in Shopping List and in copied or printed shopping lists. Edit, remove, or immediately undo removal. Notes stay with the recipe when it leaves the shopping menu or a same-ID recipe is replaced; a confirmed local removal also removes its private reminder. Shared reminders have their own lifecycle. Notes do not change ingredients, quantities, or cooking steps.
+- **Shopping list:** open **Recipes & staples** to add meals and adjust servings, or use **+** for groceries. Expand an item for its sources, department, pantry amount and purchase override. The count shows outstanding groceries. Copy and print include the entire outstanding list even during search. Recipe updates require an explicit refresh of the saved trip ingredients.
+- **Trip options:** start a new private list or share a copy with your connected household. On a second device choose **Open household trip**. Finishing the household trip ends it for everyone and returns you to your private list. Saved staples remain private. [Shopping trips, sync requirements and acceptance exercise](docs/SHOPPING_TRIPS.md)
+- **Personal shopping notes:** in a recipe’s Overview, choose **Add note** near the shopping-list action. Keep a plain-text reminder of up to 500 characters, such as a preferred brand. Notes appear beside their recipes in the private trip and its copied or printed lists. The household list uses only separately shared reminders. Edit, remove, or immediately undo removal. Notes stay with the recipe when it leaves the shopping menu or a same-ID recipe is replaced. A confirmed local removal also removes its private reminder. Shared reminders have their own lifecycle.
 - **Dinner timing:** choose **Time this dinner** from the shopping list. Set a serving date and time to align up to 12 recipes into one chronological timeline, with individual start times, overlapping tasks, and temperature guidance. This coordinates estimates; it does not automatically resolve oven or burner conflicts or change cooking times when servings change.
 - **Cooking conveniences:** use **Focus mode** for larger instructions and fewer distractions (Escape exits). Opt into **Keep screen awake** on supported browsers and **Enable timer sound** for a brief foreground chime. Both turn off when you leave Cook; sound needs an explicit click each time you return. Add a minute to a running or paused timer; adding time to a finished timer leaves it paused until you resume it.
 - **Pick up where you left off:** active sessions appear in the library with step progress and live timer summaries. Resume without losing work.
@@ -82,14 +83,14 @@ The app uses Vite, React, strict TypeScript, Tailwind CSS, Lucide, Zod, and Vite
 
 ## Persistence and practical limits
 
-- IndexedDB stores recipes, private reminders, shared records, pending operations, raw migration data and recovery copies. The original localStorage collection remains available for recovery. Device preferences and cooking progress use the existing versioned localStorage keys.
+- IndexedDB stores recipes, trips, private staples, reminders, shared records, pending operations, raw migration data and recovery copies. The original localStorage collection remains available for recovery. Device preferences and cooking progress use the existing versioned localStorage keys.
 - **Sync** checks for changes immediately. Signing in with the household password enables automatic recipe sync on the current deployed release. A new device reuses the household cookie, finds the established shared cookbook, and saves a recovery copy before merging. Choose a Space when several are plausible. Settings shows pending changes, last successful sync, pause/resume, recovery downloads, and conflict review. Shopping reminders require per-recipe consent.
 - Install Countertop from Settings or your browser menu. After the first successful online load and worker installation, saved recipes reopen offline. The footer shows the version and Git commit. When a new release is available, finish any open edits and select **Reload to update**.
 - **Full cookbook backup** transfers recipes, reminders and device-local progress. A restore pauses sharing for a new preview. **Download recovery copies** also includes queue and version history held in the browser. Recipe-only exports contain authored recipes.
 - Timer remaining time is calculated from persisted timestamps, so throttled tab intervals do not accumulate drift. Finished timers show visible alerts. Optional chimes play only for newly finished timers while the cooking view is visible and audio is enabled; they are not replayed after reload or a hidden tab. Device volume and browser audio policy still apply. There are no push notifications or guaranteed alerts when the browser is closed.
 - Screen wake lock requires a supporting browser and a secure context (HTTPS or localhost). The app reports whether a lock is active or declined, releases it when Cook is hidden or left, and requests it again when the visible cooking page returns. Browser or battery policies can release it. Focus mode itself does not depend on this API.
 - The production service worker caches the static shell and bundled assets for offline reload after its first successful installation. Optional remote cover URLs need a connection; local bundled imagery does not.
-- Shopping merges equal normalized ingredient identities only when units and quantity kinds are compatible. Basic unit aliases are supported; universal weight/volume conversions are outside v0.1.
+- Shopping combines equal identities, names, preparations and optionality within supported families (oz/lb, g/kg, tsp/tbsp/cup, ml/L) or like counts. Text, unknown units and distinct preparations stay separate.
 - Scaling changes ingredient quantities only. Cook larger batches according to actual doneness, pan capacity, and the recipe’s notes. Cooking times are approximate.
 
 Automated domain and persistence tests run with `pnpm test`; strict checking and the production build have separate commands above. No lint script is configured.
@@ -101,6 +102,8 @@ Run `node scripts/browser-stretch.mjs` for the dinner timing, focus, wake-lock l
 Run `node scripts/browser-backup.mjs` for full backup export, preview, cancel, restore, timer freezing, validation, and responsive checks.
 
 Run `node scripts/browser-shopping-notes.mjs` for note editing, refresh recovery, copy/print, safe text rendering, long-note responsive layouts, and recipe replacement/removal behavior.
+
+Run `node scripts/browser-trips.mjs` for planning, touch shopping and trip lifecycle checks and `node scripts/browser-trip-migration.mjs` for interrupted upgrades and v1/v2 restores. The real-service `browser-sync.mjs` suite also covers shared trips with a compiled sibling service.
 
 Regenerate JSON Schemas after changing the runtime schema with `node docs/generate-schema.mjs`. Runtime validation also enforces cross-field rules that JSON Schema cannot express; see the format guide. See [`docs/assets.md`](docs/assets.md) for image provenance and font/icon licenses.
 

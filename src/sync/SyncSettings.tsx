@@ -2,6 +2,7 @@ import { useReleaseStatus } from '../pwa/release';
 import { useReloadGuard } from '../pwa/reload-guard';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { RefreshCw } from 'lucide-react';
+import { tripRows, tripSchema } from '../domain/trip';
 import { activity, afterSave, approve, connect, setPaused, loadSpaces, login, logout, resolve, run, selectNote, status, subscribeActivity } from './engine';
 import { candidate, localValue, shareRecipe, type Cookbook, type Review } from './model';
 import { keyOf, same } from './protocol';
@@ -20,6 +21,9 @@ export function SyncButton({ open }: { open: () => void }) {
   }}><RefreshCw size={15} aria-hidden="true"/>Sync</button><small aria-live="polite">{label}</small></div>;
 }
 type Action = (fn: () => Promise<unknown>) => void;
+function recordLabel(kind: string) {
+  return kind === 'shopping-trip' ? 'Household trip' : kind === 'shopping-note' ? 'Reminder' : kind === 'recipe' ? 'Recipe' : kind;
+}
 function Preview({ s, act }: { s: Cookbook; act: Action }) {
   const [uploads, setUploads] = useState<string[]>([]);
   const [notes, setNotes] = useState<string[]>([]);
@@ -31,7 +35,7 @@ function Preview({ s, act }: { s: Cookbook; act: Action }) {
     <p>{rows.length} shared records downloaded. Exact matches link automatically. Different versions stay available for review.</p>
     <ul>{rows.map(row => {
       const local = localValue(s, row.kind, row.recordId);
-      return <li key={keyOf(row.kind, row.recordId)}>{row.kind === 'shopping-note' ? 'Reminder' : 'Recipe'} · {row.recordId} — {candidate(s, row) || (row.deleted ? 'Shared deletion' : same(local, row.value) ? 'Exact match' : local ? 'Different versions' : 'Download')}</li>;
+      return <li key={keyOf(row.kind, row.recordId)}>{recordLabel(row.kind)} · {row.recordId} — {candidate(s, row) || (row.deleted ? 'Shared deletion' : same(local, row.value) ? 'Exact match' : local ? 'Different versions' : 'Download')}</li>;
     })}</ul>
     {locals.length > 0 && <fieldset><legend>Upload selected local recipes</legend>{locals.map(r => <label key={r.id}><input type="checkbox" checked={uploads.includes(r.id)} onChange={() => setUploads(toggle(uploads, r.id))}/>{r.name}</label>)}</fieldset>}
     {Object.keys(s.privateNotes).length > 0 && <fieldset><legend>Share selected personal reminders</legend>{Object.entries(s.privateNotes).map(([id, note]) => <label key={id}><input type="checkbox" checked={notes.includes(id)} onChange={() => setNotes(toggle(notes, id))}/>{s.recipes.find(r => r.id === id)?.name ?? id} · {note}</label>)}</fieldset>}
@@ -39,10 +43,28 @@ function Preview({ s, act }: { s: Cookbook; act: Action }) {
     <button className="btn btn-primary" onClick={() => act(() => approve(s.revision, uploads, notes))}>Apply recovery choices</button>
   </section>;
 }
+function TripSummary({ value }: { value: unknown }) {
+  if (!value) return <p>No active trip</p>;
+  const parsed = tripSchema.safeParse(value);
+  if (!parsed.success) return <p>Unsupported trip</p>;
+  return <>
+    {parsed.data.selections.map(s => <p key={s.recipeId}>{s.name} · {s.servings} servings</p>)}
+    <ul>{tripRows(parsed.data).map(item => <li key={item.key}>
+      {item.name} · {item.amount} · {item.mark.purchased ? 'Purchased' : item.atHome ? 'At home' : 'To buy'} · {item.department}
+    </li>)}</ul>
+  </>;
+}
 function Comparison({ row, s, act }: { row: Review; s: Cookbook; act: Action }) {
   const local = row.local; const remote = row.remote?.value ?? null;
   const queued = s.pending.filter(p => p.recordId === row.id && p.kind === row.kind).at(-1);
   const differentQueue = queued && !same(queued.value, local);
+  const trip = row.kind === 'shopping-trip';
+  const canUseLocal = trip ? row.id === 'active' && (!!local || queued?.value === null) : ['recipe', 'shopping-note'].includes(row.kind);
+  function send(choice: 'local' | 'queued') {
+    const value = choice === 'queued' ? queued?.value : local;
+    if (trip && !window.confirm(value ? 'Replace the entire household trip with this version for everyone in the Space?' : 'Finish the household trip for everyone in the Space?')) return;
+    act(() => resolve(row, choice));
+  }
   const fields = local && remote && typeof local === 'object' && typeof remote === 'object'
     ? [...new Set([...Object.keys(local), ...Object.keys(remote)])].filter(k => !same((local as Record<string, unknown>)[k], (remote as Record<string, unknown>)[k])) : [];
   const scalarChanges = fields.flatMap(field => {
@@ -51,17 +73,18 @@ function Comparison({ row, s, act }: { row: Review; s: Cookbook; act: Action }) 
     if ([before, after].some(v => v != null && typeof v === 'object')) return [];
     return [{ field, before: String(before ?? 'Unset'), after: String(after ?? 'Unset') }];
   });
-  return <section className="sync-comparison"><h4>{row.kind === 'recipe' ? 'Recipe' : 'Reminder'} · {row.id}</h4><p>{row.reason}</p>
+  return <section className="sync-comparison"><h4>{recordLabel(row.kind)} · {row.id}</h4><p>{row.reason}</p>
     {fields.length > 0 && <p>Changed fields · {fields.join(', ')}</p>}
     {scalarChanges.map(({field,before,after}) => <dl className="sync-difference" key={field}>
       <dt>{field} on this device</dt><dd>{before}</dd><dt>{field} in the shared Space</dt><dd>{after}</dd>
     </dl>)}
     {row.kind === 'recipe' && <p>Accepting the shared version can change the steps or ingredients shown on this device. Saved progress and personal reminders remain in recovery copies.</p>}
-    <div className="sync-copies">{[['This device', local], ['Shared Space', remote]].map(([name, value]) => <details key={String(name)}><summary>{String(name)}</summary><pre>{value ? JSON.stringify(value, null, 2) : 'No current record'}</pre></details>)}</div>
-    {differentQueue && <details><summary>Previously queued on this device</summary><pre>{JSON.stringify(queued.value, null, 2) ?? 'Deletion'}</pre><button className="btn btn-secondary" onClick={() => act(() => resolve(row, 'queued'))}>Use previously queued version</button></details>}
+    {trip && <p>Compare the lists before choosing a whole trip. Either choice saves a recovery copy. Your private list stays separate.</p>}
+    <div className="sync-copies">{[['This device', local], ['Shared Space', remote]].map(([name, value]) => <details key={String(name)}><summary>{String(name)}</summary>{trip && <TripSummary value={value}/>}<pre>{value ? JSON.stringify(value, null, 2) : 'No current record'}</pre></details>)}</div>
+    {differentQueue && <details><summary>Previously queued on this device</summary>{trip && <TripSummary value={queued.value}/>}<pre>{JSON.stringify(queued.value, null, 2) ?? 'Deletion'}</pre><button className="btn btn-secondary" onClick={() => send('queued')}>Use previously queued version</button></details>}
     <button className="btn btn-secondary" onClick={() => downloadJson('countertop-comparison.json', { ...row, queued: queued?.value })}>Export both copies</button>
-    {['recipe', 'shopping-note'].includes(row.kind) && <button className="btn btn-secondary" onClick={() => act(() => resolve(row, 'local'))}>{row.remote?.deleted && local ? 'Restore local copy to Space' : !local && remote ? 'Delete the shared copy' : 'Use local version in Space'}</button>}
-    {(!row.remote || !candidate(s, row.remote)) && <button className="btn btn-secondary" onClick={() => act(() => resolve(row, 'server'))}>{!row.remote ? 'Keep on this device' : row.remote.deleted ? 'Accept deletion on this device' : 'Use shared version on this device'}</button>}
+    {canUseLocal && <button className="btn btn-secondary" onClick={() => send('local')}>{trip && !local ? 'Finish household trip' : row.remote?.deleted && local ? 'Restore local copy to Space' : !local && remote ? 'Delete the shared copy' : 'Use local version in Space'}</button>}
+    {(!row.remote || !candidate(s, row.remote)) && <button className="btn btn-secondary" onClick={() => act(() => resolve(row, 'server'))}>{!row.remote ? trip ? 'Discard shared draft on this device' : 'Keep on this device' : row.remote.deleted ? 'Accept deletion on this device' : 'Use shared version on this device'}</button>}
   </section>;
 }
 export function SyncSettings({ onBackup }: { onBackup: () => void }) {
@@ -104,6 +127,7 @@ export function SyncSettings({ onBackup }: { onBackup: () => void }) {
         <button className="btn btn-secondary" disabled={!chosen || release !== 'current'} onClick={() => act(() => connect(chosen))}>Use this Space</button>
       </section>}
       {s.scope && <section><p>Shared Space · {s.boundSpace?.name ?? s.scope.spaceId}</p>
+        {!a.offline && !s.paused && !a.working && !a.shoppingTrip && <p>Household trip support could not be verified. Trip uploads stay on this device until the service confirms support.</p>}
         {a.spaces.some(sp => sp.id !== s.scope?.spaceId) && <details><summary>Change Space</summary>
           <p>This device keeps each Space’s cookbook, queued changes, notes and cooking progress separately. Returning to a Space resumes its queue.</p>
           <label>Destination Space<select value={chosen} onChange={e => setSpace(e.target.value)}>{a.spaces.map(sp => <option key={sp.id} value={sp.id}>{sp.name}</option>)}</select></label>

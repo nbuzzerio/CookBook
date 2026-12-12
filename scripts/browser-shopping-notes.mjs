@@ -19,11 +19,12 @@ await page.evaluate(({recipe})=>{
   const save=(key,value)=>localStorage.setItem(`countertop:v1:${key}`,JSON.stringify({version:1,value}));
   save(`ingredients:${recipe.id}`,[recipe.ingredients[0].id]);
   save(`session:${recipe.id}`,{status:'paused',accumulatedMs:1500,startedAt:null,completedIds:[recipe.events[0].id],selectedId:recipe.events[0].id,timers:{}});
-  save('shopping-plan',[{recipeId:recipe.id,servings:recipe.servings}]);
 },{recipe});
 await page.goto(`${base}#/recipe/${recipe.id}/overview`);
 await page.reload();
 await page.locator('.ingredient-preview .preview-group').first().waitFor();
+await page.getByRole('button',{name:'Add to shopping list',exact:true}).click();
+await expect(page.getByRole('button',{name:'Shopping list updated'})).toBeVisible();
 const originalGroups=await page.locator('.ingredient-preview .preview-group').allTextContents();
 const storedWork=await page.evaluate(id=>[localStorage.getItem(`countertop:v1:ingredients:${id}`),localStorage.getItem(`countertop:v1:session:${id}`)],recipe.id);
 const note='Buy <b>the GF brand</b>.\n3 cups? Check the package label.';
@@ -65,10 +66,14 @@ const groceryRows=await page.locator('.shopping-item').allTextContents();
 await page.getByRole('button',{name:'Copy list',exact:true}).click();
 await expect(page.getByRole('textbox',{name:'Shopping list text'})).toContainText(`Shopping note: Buy <b>the GF brand</b>.\n    3 cups? Check the package label.`);
 await page.emulateMedia({media:'print'});
-await expect(page.locator('.shopping-recipe-note')).toBeVisible();
+await expect(page.locator('.trip-print')).toBeVisible();
+await expect(page.locator('.trip-print')).toContainText(note.split('\n')[0]);
 await expect(page.getByRole('link',{name:'Edit note in recipe',exact:true})).toBeHidden();
 await page.emulateMedia({media:'screen'});
+await page.getByRole('button',{name:'View shopping notes'}).click();
+page.once('dialog',dialog=>dialog.accept());
 await page.getByRole('button',{name:`Remove ${recipe.name} from shopping list`,exact:true}).click();
+await expect(page.locator('.shopping-recipe')).toHaveCount(0);
 await page.goto(`${base}#/recipe/${recipe.id}/overview`);
 await expect(page.locator('.shopping-note-text')).toHaveText(note);
 await page.getByRole('button',{name:'Add to shopping list',exact:true}).click();
@@ -81,6 +86,7 @@ for(const width of [360,390,768,1280]){
   await page.setViewportSize({width,height:900});
   for(const route of [`/recipe/${recipe.id}/overview`,'/shopping']){
     await page.goto(`${base}#${route}`);
+    if (route==='/shopping' && await page.locator('.trip-plan-toggle').getAttribute('aria-expanded') === 'false') await page.locator('.trip-plan-toggle').click();
     await page.locator(route==='/shopping'?'.shopping-recipe-note':'.shopping-note-text').waitFor();
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`Long note overflow: ${width} ${route}`);
   }
@@ -107,6 +113,7 @@ await page.setViewportSize({width:390,height:844});
 await page.getByRole('button',{name:'Toggle light or dark theme'}).click();
 await page.locator('.shopping-note').screenshot({path:'.qa/shopping-notes/note-dark.png'});
 await page.goto(`${base}#/shopping`);
+await page.locator('.trip-plan-toggle').click();
 await page.locator('.shopping-recipe').screenshot({path:'.qa/shopping-notes/shopping-phone.png'});
 await page.goto(`${base}#/settings`);
 page.once('dialog',dialog=>dialog.accept());

@@ -8,13 +8,25 @@ import { assertLibrary, change, hasProgress, notifySave, onPeerSave, refresh, sn
 
 const api = new SyncApi();
 const sessionChannel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('household-session');
-let info = { working: false, signedIn: false, signedOut: false, error: '', chooseSpace: false, spaces: [] as Space[], offline: !navigator.onLine };
+let info = { working: false, signedIn: false, signedOut: false, shoppingTrip: false, error: '', chooseSpace: false, spaces: [] as Space[], offline: !navigator.onLine };
 const listeners = new Set<() => void>();
 export const activity = () => info;
 export const subscribeActivity = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
 function update(patch: Partial<typeof info> = {}) {
   info = { ...info, signedIn: !!api.session, signedOut: api.authState === 'signed-out', offline: !navigator.onLine, ...patch };
+  if (!api.session || api.session.principalId !== snapshot()?.scope?.owner || info.offline || releaseStatus() !== 'current') info.shoppingTrip = false;
   listeners.forEach(fn => fn());
+}
+async function checkTripSupport() {
+  try {
+    const capabilities = await api.call('/apps/recipes/capabilities');
+    update({ shoppingTrip: !!capabilities && typeof capabilities === 'object' && 'shoppingTrip' in capabilities && capabilities.shoppingTrip === 1 });
+  } catch (error) {
+    update({ shoppingTrip: false });
+    // An older deployment has no capabilities endpoint. Keep existing
+    // exchanges working while retaining any trip queue on the device.
+    if (error instanceof ApiError && [401, 429].includes(error.status)) throw error;
+  }
 }
 let active: Promise<void> | undefined;
 type Wake = { force: boolean; checkSession: boolean };
@@ -96,6 +108,7 @@ async function pass(force: boolean, checkSession: boolean) {
         s = snapshot();
       }
       if (!s.boundSpace || s.boundSpace.archived || s.boundSpace.kind !== 'shared') throw new Error('This Space is unavailable for sharing. Choose an active shared Space.');
+      if (checkSession || !info.shoppingTrip || s.pending.some(p => p.kind === 'shopping-trip')) await checkTripSupport();
       for (let i = 0; i < 16; i++) {
         const latest = await refresh();
         if (!latest || latest.paused) return;
@@ -107,12 +120,12 @@ async function pass(force: boolean, checkSession: boolean) {
           }, 'Before initial household reconciliation');
           continue;
         }
-        const req = exchangeRequest(s);
+        const req = exchangeRequest(s, info.shoppingTrip);
         try {
           const page = await api.exchange(req);
           await change(state => applyPage(state, req, page, hasProgress));
           s = snapshot();
-          if (s.phase === 'ready' && !s.catchUp && !exchangeRequest(s).changes.length) return;
+          if (s.phase === 'ready' && !s.catchUp && !exchangeRequest(s, info.shoppingTrip).changes.length) return;
         } catch (err) {
           if (!(err instanceof ApiError && err.code === 'CURSOR_RESET_REQUIRED')) throw err;
           await change(stageAgain, 'Before downloading replacement history');

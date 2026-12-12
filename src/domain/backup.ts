@@ -3,11 +3,12 @@ import { recipeSchema } from './schema';
 import { validateCollectionSize } from './importExport';
 import { shoppingNotesSchema } from './shoppingNotes';
 import { aggregateShopping } from './shopping';
+import { manualItemSchema, tripSchema } from './trip';
 import { pauseTimer, timerSchema } from './timers';
 import { elapsedTime, sessionSchema } from '../features/cooking/session';
 import { reconcileShoppingChecklist, shoppingCompletionKey } from '../features/shopping/checklist';
 
-export const MAX_BACKUP_BYTES = 4 * 1024 * 1024;
+export const MAX_BACKUP_BYTES = 16 * 1024 * 1024;
 const id = recipeSchema.shape.id;
 const timestamp = z.number().finite().nonnegative().max(253402300799999);
 const servings = z.number().finite().min(1).max(100);
@@ -37,6 +38,11 @@ export const backupStateSchema = z.object({
   ingredientChecks: record(ids(300)),
   sessions: record(backupSessionSchema),
   shoppingChecklist: z.object({ checked: checklistKeys, hidden: checklistKeys }).strict(),
+  trips: z.object({
+    local: tripSchema,
+    copies: z.array(tripSchema),
+    staples: z.array(manualItemSchema).max(500).refine(items => unique(items.map(item => item.id)), 'Duplicate staple IDs'),
+  }).strict().optional(),
   dinnerTiming: z.object({ serveAt: timestamp.int().positive() }).strict().nullable(),
 }).strict().superRefine((state, context) => {
   const recipes = new Map(state.recipes.map(recipe => [recipe.id, recipe]));
@@ -86,10 +92,17 @@ export const backupStateSchema = z.object({
 
 export const backupSchema = z.object({
   format: z.literal('countertop-backup'),
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   createdAt: z.string().datetime({ offset: true }).refine(value => Date.parse(value) >= 0, 'Use a valid backup timestamp from 1970 onward'),
   state: backupStateSchema,
-}).strict();
+}).strict().superRefine(({ version, state }, context) => {
+  if ((version === 2) !== !!state.trips) {
+    context.addIssue({ code: 'custom', path: ['state', 'trips'], message: 'Trip data does not match the backup version.' });
+  }
+  if (state.trips && (state.shoppingPlan.length || state.shoppingChecklist.checked.length || state.shoppingChecklist.hidden.length)) {
+    context.addIssue({ code: 'custom', path: ['state'], message: 'A trips backup cannot also contain a legacy shopping list.' });
+  }
+});
 
 export type BackupState = z.infer<typeof backupStateSchema>;
 export type CookbookBackup = z.infer<typeof backupSchema>;
@@ -102,7 +115,7 @@ function validateBackup(value: unknown): CookbookBackup {
 }
 
 function checkSize(text: string): void {
-  if (new TextEncoder().encode(text).length > MAX_BACKUP_BYTES) throw new Error('This backup is too large. Full cookbook backups must be 4 MB or smaller; image files stay separate.');
+  if (new TextEncoder().encode(text).length > MAX_BACKUP_BYTES) throw new Error('This backup is too large. Full cookbook backups must be 16 MB or smaller. Image files stay separate.');
 }
 
 export function parseBackup(text: string): CookbookBackup {
@@ -113,7 +126,7 @@ export function parseBackup(text: string): CookbookBackup {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !('format' in value) || value.format !== 'countertop-backup') {
     throw new Error('Expected a full Countertop backup. Recipe-only JSON files belong in Import recipes.');
   }
-  if (!('version' in value) || value.version !== 1) throw new Error('Unsupported or missing backup version. Countertop supports backup version: 1.');
+  if (!('version' in value) || (value.version !== 1 && value.version !== 2)) throw new Error('Unsupported or missing backup version. Countertop supports versions 1 and 2.');
   return validateBackup(value);
 }
 

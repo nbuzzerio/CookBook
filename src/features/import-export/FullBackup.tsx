@@ -79,7 +79,7 @@ export function FullBackup({ onExport, onRestore, currentRecipeCount }: Props) {
       <span className="data-section-icon"><Archive size={20} aria-hidden="true" /></span>
       <div><h2 id={`${id}-title`}>Full cookbook backup</h2><p>Your recipes and all the little things that make them yours.</p></div>
     </div>
-    <p className="full-backup-description">Save recipes, personal shopping notes, favorites, serving choices, shopping lists, ingredient checks, cooking progress, dinner timing, and appearance together in one file.</p>
+    <p className="full-backup-description">Save recipes, personal shopping notes, favorites, serving choices, shopping trips, staples, ingredient checks, cooking progress, dinner timing, and appearance together in one file. Household trips return as private copies.</p>
     <div className="full-backup-actions">
       <button type="button" className="btn btn-primary" onClick={download} disabled={restoring}><ArrowDownToLine size={17} aria-hidden="true" />Download full backup</button>
       <button type="button" className="btn btn-secondary" ref={chooseButton} onClick={() => input.current?.click()} disabled={reading || restoring}><ArrowUpFromLine size={17} aria-hidden="true" />{reading ? 'Reading backup…' : 'Choose backup file'}</button>
@@ -100,6 +100,8 @@ export function FullBackup({ onExport, onRestore, currentRecipeCount }: Props) {
         <div><dt>Favorites</dt><dd>{backup.state.favorites.length}</dd></div>
         <div><dt>Shopping notes</dt><dd>{Object.keys(backup.state.shoppingNotes).length}</dd></div>
         <div><dt>Cooking sessions</dt><dd>{Object.keys(backup.state.sessions).length}</dd></div>
+        <div><dt>Shopping trips</dt><dd>{backup.state.trips ? 1 + backup.state.trips.copies.length : Number(!!backup.state.shoppingPlan.length)}</dd></div>
+        <div><dt>Staples</dt><dd>{backup.state.trips?.staples.length ?? 0}</dd></div>
       </dl>
       <div className="full-backup-replace" id={`${id}-replace`}><AlertCircle size={19} aria-hidden="true" /><p><strong>This replaces your current cookbook.</strong> Your {currentRecipeCount} current {currentRecipeCount === 1 ? 'recipe' : 'recipes'} and all Countertop lists, notes, preferences, and progress will be replaced by this backup. They will not be merged. Download a full backup first if you want to keep your current data. Close other Countertop tabs before restoring.</p></div>
       <p className="full-backup-timers">Running cooking sessions and timers return paused at the backup’s saved time. Timers already elapsed then show as finished. Resume when you’re ready to cook.</p>

@@ -49,13 +49,16 @@ try {
   await page.goto(`${base}#/settings`);
   await page.reload();
   await page.goto(`${base}#/shopping`);
-  await page.locator('.shopping-item input').first().check();
+  await page.locator('.shopping-item input').first().click();
+  await expect(page.getByRole('region',{name:'Purchased'}).getByRole('checkbox')).toBeChecked();
   await page.getByRole('button', { name: 'Clear purchased', exact: true }).click();
-  await page.locator('.shopping-item input').first().check();
+  await expect(page.locator('.shopping-hidden-note')).toBeVisible();
+  await page.locator('.shopping-item input').first().click();
+  await expect(page.locator('.shopping-item input:checked')).toHaveCount(1);
   const groceryRows = await page.locator('.shopping-item').allTextContents();
-  const shoppingChecklist = await read('shopping-checklist');
-  assert.equal(shoppingChecklist.checked.length, 2);
-  assert.equal(shoppingChecklist.hidden.length, 1);
+  const trip = (await readLibrary(page)).localTrip;
+  assert.equal(trip.marks.filter(m => m.purchased).length, 2);
+  assert.equal(trip.marks.filter(m => m.hidden).length, 1);
 
   await page.goto(`${base}#/settings`);
   const downloaded = page.waitForEvent('download');
@@ -63,10 +66,10 @@ try {
   await (await downloaded).saveAs('.qa/full-backup/full-backup.json');
   const backup = JSON.parse(await fs.readFile('.qa/full-backup/full-backup.json', 'utf8'));
   assert.equal(backup.format, 'countertop-backup');
-  assert.equal(backup.version, 1);
+  assert.equal(backup.version, 2);
   assert.deepEqual(backup.state.recipes, recipes);
   assert.deepEqual(backup.state.favorites, [recipe.id]);
-  assert.deepEqual(backup.state.shoppingChecklist, shoppingChecklist);
+  assert.deepEqual(backup.state.trips.local, trip);
   assert.equal(backup.state.shoppingNotes[recipe.id], note);
   assert.equal(backup.state.sessions[recipe.id].status, 'running');
 
@@ -112,6 +115,7 @@ try {
     [`ingredients:${recipe.id}`]: backup.state.ingredientChecks[recipe.id],
   };
   for (const [key, value] of Object.entries(expectedStored)) assert.deepEqual(await read(key), value, `${key} restored`);
+  assert.deepEqual((await readLibrary(page)).localTrip, trip);
   assert.equal(await page.evaluate(() => localStorage.getItem('another-app:keep')), 'untouched');
   assert.equal(await page.evaluate(prefix => localStorage.getItem(prefix + 'restore-journal'), prefix), null);
   const originalSession = backup.state.sessions[recipe.id];

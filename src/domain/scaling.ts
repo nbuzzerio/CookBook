@@ -19,12 +19,16 @@ export function formatQuantity(value: number): string {
   return Number(value > 0 && value < 0.1 ? value.toPrecision(2) : value.toFixed(2)).toString();
 }
 
+export const contextualUnits = ['clove', 'can', 'bunch', 'slice', 'sprig', 'package', 'bag', 'bottle',
+  'jar', 'carton', 'roll', 'pack', 'box', 'head', 'stick', 'piece', 'tin'];
+export const pluralUnit = (unit: string) => unit + (unit === 'box' || unit === 'bunch' ? 'es' : 's');
+const countableUnits = ['cup', 'tablespoon', 'teaspoon', ...contextualUnits];
+
 export function amountText(quantity?: number, unit?: string, quantityText?: string): string {
   if (quantity === undefined) return quantityText ?? '';
-  const countableUnits = ['cup', 'tablespoon', 'teaspoon', 'clove', 'can', 'bunch', 'slice', 'sprig', 'package'];
   let displayUnit = unit ?? '';
-  const singular = displayUnit.replace(/s$/, '');
-  if (countableUnits.includes(singular)) displayUnit = quantity <= 1 ? singular : `${singular}s`;
+  const singular = countableUnits.find(name => displayUnit === name || displayUnit === pluralUnit(name));
+  if (singular) displayUnit = quantity <= 1 ? singular : pluralUnit(singular);
   return [formatQuantity(quantity), displayUnit, quantityText].filter(Boolean).join(' ');
 }
 

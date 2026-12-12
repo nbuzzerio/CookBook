@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import type { Recipe } from '../domain/schema';
+import type { Trip } from '../domain/trip';
 
-export type Kind = 'recipe' | 'shopping-note';
-export type Value = Recipe | { note: string };
+export type Kind = 'recipe' | 'shopping-note' | 'shopping-trip';
+export type Value = Recipe | { note: string } | Trip;
 export type Association = { personId: string; role: string };
 export type Operation = { operationId: string; kind: Kind; recordId: string; baseServerVersion: string | null } & (
   { type: 'put'; schemaVersion: 1; value: Value; people: Association[]; resurrect?: true } | { type: 'delete' });

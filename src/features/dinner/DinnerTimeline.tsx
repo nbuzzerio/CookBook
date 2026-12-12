@@ -3,20 +3,53 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { AlertCircle, ArrowRight, ChefHat, Check, Clock3, CookingPot, GitBranch, ListChecks, Thermometer, Utensils } from 'lucide-react';
 import { z } from 'zod';
 import type { Recipe } from '../../domain/schema';
-import type { ShoppingSelection } from '../../domain/shopping';
+import type { TripSelection } from '../../domain/trip';
 import { createDinnerPlan, dinnerDateLabel, dinnerTimeLabel, MAX_DINNER_RECIPES, parseLocalDinnerTime, suggestDinnerTime, toLocalDinnerInput, type DinnerEvent } from '../../domain/dinner';
 import { usePersistentState } from '../../storage/usePersistentState';
+import { dinnerMenu } from './menu';
 import './dinner.css';
 
 type Props = {
   recipes: Recipe[];
-  selections: ShoppingSelection[];
+  selections: TripSelection[];
   onOpenRecipe: (id: string) => void;
 };
 
 const timingSchema = z.object({ serveAt: z.number().int().positive().max(253402300799999) });
 
-export function DinnerTimeline({ recipes, selections, onOpenRecipe }: Props) {
+export function DinnerTimeline(props: Props) {
+  const { menu, changed } = dinnerMenu(props.recipes, props.selections);
+  return <div className="dinner-page">
+    <header className="dinner-heading">
+      <p className="eyebrow">A LITTLE COORDINATION, A CALMER KITCHEN</p>
+      <h1>Everything, to the table.</h1>
+      <p>One serving time. A clear place to start each recipe on your shopping-list menu.</p>
+    </header>
+
+    {changed ? <section className="dinner-empty" role="alert" aria-labelledby="dinner-review-title">
+      <AlertCircle size={36} strokeWidth={1.3} />
+      <h2 id="dinner-review-title">Review your dinner recipes.</h2>
+      <p>These recipes changed or are unavailable. Your shopping list still has the saved ingredients.</p>
+      <p style={{ overflowWrap: 'anywhere' }}><strong>{menu.filter(item => item.changed).map(item => item.entry.name).join(' · ')}</strong></p>
+      <p>Update or remove the affected recipes in your shopping list before timing dinner.</p>
+      <a className="btn btn-primary" href="#/shopping">Review shopping list <ArrowRight size={17} /></a>
+    </section> : menu.length > MAX_DINNER_RECIPES ? <section className="dinner-empty" aria-labelledby="dinner-limit-title">
+      <CookingPot size={36} strokeWidth={1.3} />
+      <h2 id="dinner-limit-title">A smaller menu for this dinner.</h2>
+      <p>Your shopping list has {menu.length} recipes. Dinner timing supports up to {MAX_DINNER_RECIPES} recipes at once. Remove some recipes from the shopping menu to build a complete timing plan.</p>
+      <a className="btn btn-primary" href="#/shopping">Adjust shopping menu <ArrowRight size={17} /></a>
+    </section> : menu.length === 0 ? <section className="dinner-empty">
+      <CookingPot size={36} strokeWidth={1.3} />
+      <h2>First, decide what’s for dinner.</h2>
+      <p>Add recipes to your shopping list, then come back to bring their cooking timelines together.</p>
+      <a className="btn btn-primary" href="#/shopping">Go to shopping list <ArrowRight size={17} /></a>
+    </section> : <DinnerSchedule {...props} />}
+  </div>;
+}
+
+// Never suggest a time or construct even a partial schedule for a stale trip.
+// A library or trip update can unmount the schedule while this route is open.
+function DinnerSchedule({ recipes, selections, onOpenRecipe }: Props) {
   const [timing, setTiming] = usePersistentState('dinner-timing', timingSchema, () => ({ serveAt: suggestDinnerTime(recipes, selections) }));
   const [draftTime, setDraftTime] = useState(() => toLocalDinnerInput(timing.serveAt));
   const [error, setError] = useState('');
@@ -64,24 +97,7 @@ export function DinnerTimeline({ recipes, selections, onOpenRecipe }: Props) {
     setNotice(`Serving time moved to ${dinnerTimeLabel(serveAt)} on ${dinnerDateLabel(serveAt)}, allowing time for your longest recipe.`);
   }
 
-  return <div className="dinner-page">
-    <header className="dinner-heading">
-      <p className="eyebrow">A LITTLE COORDINATION, A CALMER KITCHEN</p>
-      <h1>Everything, to the table.</h1>
-      <p>One serving time. A clear place to start each recipe on your shopping-list menu.</p>
-    </header>
-
-    {plan.limitExceeded ? <section className="dinner-empty" aria-labelledby="dinner-limit-title">
-      <CookingPot size={36} strokeWidth={1.3} />
-      <h2 id="dinner-limit-title">A smaller menu for this dinner.</h2>
-      <p>Your shopping list has {plan.selectedRecipeCount} recipes. Dinner timing supports up to {MAX_DINNER_RECIPES} recipes at once. Remove some recipes from the shopping menu to build a complete timing plan.</p>
-      <a className="btn btn-primary" href="#/shopping">Adjust shopping menu <ArrowRight size={17} /></a>
-    </section> : plan.recipes.length === 0 ? <section className="dinner-empty">
-      <CookingPot size={36} strokeWidth={1.3} />
-      <h2>First, decide what’s for dinner.</h2>
-      <p>Add recipes to your shopping list, then come back to bring their cooking timelines together.</p>
-      <a className="btn btn-primary" href="#/shopping">Go to shopping list <ArrowRight size={17} /></a>
-    </section> : <>
+  return <>
       <section className="dinner-target" aria-labelledby="dinner-target-title">
         <div className="dinner-target-copy"><span className="dinner-section-icon"><Utensils size={22} strokeWidth={1.4} /></span><div><p className="eyebrow">AT THE TABLE</p><h2 id="dinner-target-title">When would you like to eat?</h2><p>We’ll work backwards from your recipes’ estimated total times.</p></div></div>
         <form className="dinner-time-form" onSubmit={applyTime} noValidate>
@@ -125,6 +141,5 @@ export function DinnerTimeline({ recipes, selections, onOpenRecipe }: Props) {
         </li>)}</ol></section>)}
         <footer className="dinner-finish"><Utensils size={26} strokeWidth={1.4} /><div><p className="eyebrow">THE MOMENT YOU’RE WORKING TOWARD</p><h3>Dinner at {dinnerTimeLabel(timing.serveAt)}.</h3><p>{dinnerDateLabel(timing.serveAt)} · Rest, finish, and serve as each recipe directs.</p></div></footer>
       </section>
-    </>}
-  </div>;
+  </>;
 }

@@ -3,12 +3,14 @@ import { sampleRecipes } from '../data';
 import { recipeSchema, type Recipe } from '../domain/schema';
 import { validateCollectionSize } from '../domain/importExport';
 import { updateShoppingNote, type ShoppingNotes } from '../domain/shoppingNotes';
+import { emptyTrip, reconcileTrip, tripSchema, type ManualItem, type Trip } from '../domain/trip';
+import { mergeTrip } from './mergeTrip';
 import { bytes, keyOf, same, uploadProblem, type ExchangeRequest, type Kind, type Operation, type Page, type Snapshot, type Space, type Value } from './protocol';
 
 type RecordContent = Pick<Snapshot, 'kind' | 'recordId' | 'schemaVersion' | 'value' | 'deleted'>;
-type Acknowledgement = Pick<Snapshot, 'serverVersion' | 'people' | 'deleted'>;
+type Acknowledgement = Pick<Snapshot, 'serverVersion' | 'people' | 'deleted'> & { trip?: Trip };
 export type Scope = { owner: string; appId: 'recipes'; spaceId: string };
-type Pending = { scope: Scope; device: string; id: string; kind: Kind; recordId: string; value: Value | null; operation?: Operation };
+type Pending = { scope: Scope; device: string; id: string; kind: Kind; recordId: string; value: Value | null; operation?: Operation; tripBase?: Trip };
 export type Review = { generation: string; kind: string; id: string; reason: string; local: unknown; remote: Snapshot | null };
 export interface Cookbook {
   revision: number;
@@ -17,6 +19,11 @@ export interface Cookbook {
   recipes: Recipe[];
   privateNotes: ShoppingNotes;
   sharedNotes: ShoppingNotes;
+  localTrip: Trip;
+  sharedTrip: Trip | null;
+  usingShared: boolean;
+  staples: ManualItem[];
+  restoredTrips?: Trip[];
   shareNotes: string[];
   privateRecipes: string[];
   phase: 'local' | 'staging' | 'preview' | 'ready';
@@ -43,13 +50,15 @@ export interface Cookbook {
   restoreId?: string;
 }
 export function fresh(): Cookbook {
-  return { revision: 0, device: crypto.randomUUID(), scope: null, recipes: structuredClone(sampleRecipes), privateNotes: {}, sharedNotes: {}, shareNotes: [], privateRecipes: [], phase: 'local', remote: {}, staged: {}, awaitingSnapshots: {}, continuation: false, freshPullRequired: false, cursor: null, pending: [], reviews: {}, lastSuccess: 0, retryAt: 0, failures: 0, issue: '', catchUp: false, migrationWarning: '' };
+  return { revision: 0, device: crypto.randomUUID(), scope: null, recipes: structuredClone(sampleRecipes), privateNotes: {}, sharedNotes: {}, shareNotes: [], privateRecipes: [], phase: 'local', remote: {}, staged: {}, awaitingSnapshots: {}, continuation: false, freshPullRequired: false, cursor: null, pending: [], reviews: {}, lastSuccess: 0, retryAt: 0, failures: 0, issue: '', catchUp: false, migrationWarning: '',
+    localTrip: emptyTrip(), sharedTrip: null, usingShared: false, staples: [] };
 }
 export function stageAgain(s: Cookbook) {
   s.initialConnection = false;
   s.staged = {}; s.cursor = null; s.phase = 'staging'; s.catchUp = true; s.lastSuccess = 0;
 }
 export function localValue(s: Cookbook, kind: string, id: string): Value | null {
+  if (kind === 'shopping-trip' && id === 'active') return s.sharedTrip;
   if (kind === 'recipe') return s.recipes.find(r => r.id === id) ?? null;
   return kind === 'shopping-note' && Object.hasOwn(s.sharedNotes, id) ? { note: s.sharedNotes[id] } : null;
 }
@@ -69,7 +78,16 @@ function enqueue(s: Cookbook, kind: Kind, recordId: string, value: Value | null,
   const tail = s.pending.some(p => forKey(p, kind, recordId));
   if (!tail && !base && value === null && !s.reviews[key]) return;
   const p: Pending = { scope: { ...s.scope }, device: s.device, id: crypto.randomUUID(), kind, recordId, value };
-  if (!tail) p.operation = materialize(p, base?.serverVersion ?? null, base, resurrect);
+  if (!tail) {
+    p.operation = materialize(p, base?.serverVersion ?? null, base, resurrect);
+    // A later download can advance s.remote while work is queued, so bind
+    // the common ancestor to the operation, including acknowledged writes
+    // whose snapshot is still on a later page.
+    if (kind === 'shopping-trip' && base && !base.deleted) {
+      if (s.awaitingSnapshots[key]) p.tripBase = s.awaitingSnapshots[key].trip;
+      else if (!candidate(s, remote)) p.tripBase = remote.value as Trip;
+    }
+  }
   s.pending.push(p);
   s.catchUp = true;
   if (s.reviews[key]) review(s, kind, recordId, s.reviews[key].reason, s.reviews[key].remote);
@@ -78,6 +96,67 @@ function enqueue(s: Cookbook, kind: Kind, recordId: string, value: Value | null,
     const issue = uploadProblem(p.operation);
     if (issue) review(s, kind, recordId, issue, remote ?? null);
   }
+}
+const tripKey = keyOf('shopping-trip', 'active');
+const isTrip = (p: Pending) => forKey(p, 'shopping-trip', 'active');
+
+export function activeTrip(s: Cookbook): Trip {
+  return s.usingShared && s.sharedTrip ? s.sharedTrip : s.localTrip;
+}
+function activeHousehold(s: Cookbook) {
+  return s.phase === 'ready' && !!s.scope && s.boundSpace?.id === s.scope.spaceId && s.boundSpace.kind === 'shared' && !s.boundSpace.archived;
+}
+function assertTripSpace(s: Cookbook) {
+  if (!activeHousehold(s)) {
+    throw new Error('Connect to an active household Space before changing the shared trip.');
+  }
+}
+function assertTrip(s: Cookbook, expected: Trip) {
+  if (!same(activeTrip(s), expected)) throw new Error('The trip changed. Review the current list and try again.');
+}
+function saveSharedTrip(s: Cookbook, trip: Trip | null, resurrect = false) {
+  assertTripSpace(s);
+  if (trip && bytes(trip) > 65536) throw new Error('This trip exceeds the 64 KiB sharing limit. Reduce the list or use a private trip.');
+  // Omitted optional fields and explicit undefined must compare identically
+  // after the service round trip, even for the head of an offline queue.
+  s.sharedTrip = trip && JSON.parse(JSON.stringify(trip)) as Trip;
+  s.usingShared = !!trip;
+  // Only the head might be in flight. An unsent successor is the complete
+  // latest draft, so even a long offline shop needs at most two operations.
+  if (!s.reviews[tripKey]) s.pending = s.pending.filter(p => !isTrip(p) || p.operation);
+  enqueue(s, 'shopping-trip', 'active', s.sharedTrip, resurrect);
+}
+export function editTrip(s: Cookbook, expected: Trip, next: Trip) {
+  assertTrip(s, expected);
+  if (s.usingShared && next.tripId !== expected.tripId) throw new Error('Finish the household trip before sharing a new one.');
+  const trip = tripSchema.parse(reconcileTrip(expected, next));
+  if (same(trip, expected)) return;
+  if (s.usingShared) saveSharedTrip(s, trip);
+  else s.localTrip = trip;
+}
+export function shareTrip(s: Cookbook, expected: Trip) {
+  assertTrip(s, expected);
+  if (s.paused || s.usingShared || s.sharedTrip || s.pending.some(isTrip) || s.reviews[tripKey]) {
+    throw new Error('Resume sync and finish or review the existing household trip before sharing another.');
+  }
+  // Consent copies the trip only. A new generation isolates the original
+  // private plan and distinguishes this trip from every prior tombstone.
+  const trip = tripSchema.parse({ ...s.localTrip, tripId: crypto.randomUUID() });
+  const prior = s.awaitingSnapshots[tripKey] ?? s.remote[tripKey];
+  if (prior && !prior.deleted) throw new Error('A household trip already exists. Sync and open it first.');
+  saveSharedTrip(s, trip, !!prior?.deleted);
+}
+export function useSharedTrip(s: Cookbook, shared: boolean) {
+  if (shared) {
+    assertTripSpace(s);
+    if (!s.sharedTrip) throw new Error('The household trip is unavailable. Sync to check for a new one.');
+  }
+  s.usingShared = shared;
+}
+export function finishSharedTrip(s: Cookbook, expected: Trip) {
+  assertTrip(s, expected);
+  if (!s.usingShared || !s.sharedTrip) throw new Error('Open the household trip before finishing it.');
+  saveSharedTrip(s, null);
 }
 export function editRecipes(s: Cookbook, before: Recipe[], after: Recipe[]) {
   if (!same(before, s.recipes)) throw new Error('The library changed in another tab or device. Review the import again.');
@@ -123,8 +202,31 @@ export function shareNote(s: Cookbook, id: string) {
   if (remote && !same(remote.value, { note })) review(s, 'shopping-note', id, 'Your reminder and the shared reminder differ.', remote);
   else if (!remote) enqueue(s, 'shopping-note', id, { note });
 }
+const unsupportedFormat = 'Unsupported record format. Export the raw copy for review.';
+
+// Older clients already advanced their cursor past this document. Only
+// retire their format warning when both retained copies agree and there
+// is no local decision to resolve. Opening the trip remains opt-in.
+export function recognizeLegacyTrip(s: Cookbook) {
+  const prior = s.reviews[tripKey];
+  const row = prior?.remote;
+  if (!prior || prior.reason !== unsupportedFormat || prior.kind !== 'shopping-trip' || prior.id !== 'active' ||
+      prior.local !== null || !activeHousehold(s) || s.sharedTrip || s.usingShared ||
+      s.pending.some(isTrip) || s.awaitingSnapshots[tripKey] ||
+      !row || row.kind !== prior.kind || row.recordId !== prior.id ||
+      !same(s.remote[tripKey], row) || candidate(s, row)) return;
+  resolveReview(s, prior, 'server');
+}
+
 export function candidate(s: Cookbook, row: RecordContent): string {
-  if (row.schemaVersion !== 1 || !recipeSchema.shape.id.safeParse(row.recordId).success || !['recipe', 'shopping-note'].includes(row.kind)) return 'Unsupported record format. Export the raw copy for review.';
+  if (row.kind === 'shopping-trip') {
+    if (row.schemaVersion !== 1 || row.recordId !== 'active') return 'Unsupported shopping trip. Export the original for review.';
+    if (row.deleted) return row.value === null ? '' : 'Invalid deletion record.';
+    const parsed = tripSchema.safeParse(row.value);
+    if (!parsed.success || !same(parsed.data, row.value) || bytes(row.value) > 65536) return 'Invalid household trip. Export the original for review.';
+    return '';
+  }
+  if (row.schemaVersion !== 1 || !recipeSchema.shape.id.safeParse(row.recordId).success || !['recipe', 'shopping-note'].includes(row.kind)) return unsupportedFormat;
   if (row.deleted) return row.value === null ? '' : 'Invalid deletion record.';
   if (row.kind === 'recipe') {
     const parsed = recipeSchema.safeParse(row.value);
@@ -137,7 +239,11 @@ export function candidate(s: Cookbook, row: RecordContent): string {
 function install(s: Cookbook, kind: string, id: string, row: RecordContent | null) {
   const problem = row && candidate(s, row);
   if (problem) throw new Error(problem);
-  if (kind === 'recipe') {
+  if (kind === 'shopping-trip') {
+    const trip = row && !row.deleted ? row.value as Trip : null;
+    if (!trip || trip.tripId !== s.sharedTrip?.tripId) s.usingShared = false;
+    s.sharedTrip = trip;
+  } else if (kind === 'recipe') {
     const at = s.recipes.findIndex(r => r.id === id);
     if (!row || row.deleted) { if (at >= 0) s.recipes.splice(at, 1); }
     else if (at >= 0) s.recipes[at] = row.value as Recipe;
@@ -198,6 +304,8 @@ export function reconcile(s: Cookbook, recipes: string[], notes: string[], prote
     if (!s.staged[key] && !s.reviews[key] && localValue(s, prior.kind, prior.recordId) && prior.kind === 'shopping-note')
       review(s, prior.kind, prior.recordId, 'The previous shared reminder is absent from this download.', null);
   }
+  if (!s.staged[tripKey] && !s.reviews[tripKey] && s.sharedTrip)
+    review(s, 'shopping-trip', 'active', 'The previous household trip is absent from this download.', null);
   for (const id of notes) shareNote(s, id);
   s.staged = {}; s.catchUp = true;
 }
@@ -206,12 +314,19 @@ export function resolveReview(s: Cookbook, displayed: Review, choice: 'local' | 
   const key = keyOf(kind, id);
   if (s.phase !== 'ready' || displayed.generation !== s.reviews[key]?.generation) throw new Error('The comparison changed. Review both copies again.');
   if (s.awaitingSnapshots[key]) throw new Error('Wait for the acknowledged shared copy to finish downloading.');
+  if (kind === 'shopping-trip') {
+    assertTripSpace(s);
+    if (id !== 'active') throw new Error('Export this unsupported shopping trip for review.');
+    if (choice === 'local' && !s.sharedTrip && s.pending.filter(isTrip).at(-1)?.value !== null)
+      throw new Error('No local decision to finish this trip is queued. Use the household copy or the queued version.');
+  }
   if (choice === 'queued') {
     const queued = s.pending.filter(p => forKey(p, kind, id)).at(-1);
     if (!queued) throw new Error('The queued copy changed. Review it again.');
     install(s, kind, id, { kind, recordId: id, schemaVersion: 1, value: queued.value, deleted: queued.value === null });
   } else if (choice === 'server') {
     if (remote) install(s, kind, id, remote);
+    else if (kind === 'shopping-trip') install(s, kind, id, null);
     else if (kind === 'recipe' && localValue(s, kind, id) && !s.privateRecipes.includes(id)) s.privateRecipes.push(id);
     else if (kind === 'shopping-note') {
       if (s.sharedNotes[id] && !s.privateNotes[id]) s.privateNotes[id] = s.sharedNotes[id];
@@ -219,29 +334,51 @@ export function resolveReview(s: Cookbook, displayed: Review, choice: 'local' | 
       s.shareNotes = s.shareNotes.filter(noteId => noteId !== id);
     }
   }
-  else if (!['recipe', 'shopping-note'].includes(kind)) throw new Error('Export this unsupported record for review.');
+  else if (!['recipe', 'shopping-note', 'shopping-trip'].includes(kind)) throw new Error('Export this unsupported record for review.');
   s.pending = s.pending.filter(p => !forKey(p, kind, id));
   delete s.reviews[key];
   if (remote) s.remote[key] = remote; else delete s.remote[key];
   if (choice !== 'server') {
+    // Restoring a finished trip (or replacing a different trip) must start
+    // a fresh generation. Other devices may still have pre-finish edits.
+    if (kind === 'shopping-trip' && s.sharedTrip && tripSchema.safeParse(remote?.value).data?.tripId !== s.sharedTrip.tripId)
+      s.sharedTrip = { ...s.sharedTrip, tripId: crypto.randomUUID() };
     const local = localValue(s, kind, id);
     if (local || remote && !remote.deleted) enqueue(s, kind as Kind, id, local, !!remote?.deleted);
   }
   s.catchUp = true;
 }
-export function exchangeRequest(s: Cookbook): ExchangeRequest {
+export function exchangeRequest(s: Cookbook, tripSupported = true): ExchangeRequest {
   if (!s.scope) throw new Error('Select a shared Space first.');
   const req: ExchangeRequest = { protocolVersion: 1, appId: 'recipes', deviceId: s.device, spaceId: s.scope.spaceId, cursor: s.cursor, limit: 25, changes: [] };
   if (s.phase !== 'ready') return req;
   for (const p of s.pending) {
     if (!same(p.scope, s.scope) || p.device !== s.device) throw new Error('Queued work belongs to a different device or Space.');
     if (!p.operation || s.reviews[keyOf(p.kind, p.recordId)]) continue;
+    if (p.kind === 'shopping-trip') {
+      if (!tripSupported) continue;
+      assertTripSpace(s);
+    }
     if (uploadProblem(p.operation)) throw new Error('Queued operation requires review.');
     req.changes.push(p.operation);
     if (bytes(req) > 1048576) { req.changes.pop(); break; }
     if (req.changes.length === 32) break;
   }
   return req;
+}
+function retryTripConflict(s: Cookbook, head: Pending, current: Snapshot | null) {
+  if (!current || current.deleted || !s.sharedTrip || !head.tripBase || s.reviews[tripKey] || candidate(s, current)) return false;
+  if (!head.operation?.baseServerVersion || BigInt(current.serverVersion) <= BigInt(head.operation.baseServerVersion)) return false;
+  // Rebase the complete local draft, including edits made since the request
+  // left the browser. Never carry a change across a trip completion.
+  const merged = mergeTrip(head.tripBase, s.sharedTrip, current.value as Trip);
+  if (!merged) return false;
+  s.remote[tripKey] = current;
+  delete s.awaitingSnapshots[tripKey];
+  s.pending = s.pending.filter(p => !isTrip(p));
+  s.sharedTrip = merged;
+  if (!same(merged, current.value)) enqueue(s, 'shopping-trip', 'active', merged);
+  return true;
 }
 export function applyPage(s: Cookbook, request: ExchangeRequest, page: Page, protectedProgress: Protected) {
   if (s.cursor !== request.cursor || s.scope?.spaceId !== request.spaceId || !['ready', 'staging'].includes(s.phase)) throw new Error('The sync preview changed. Retry.');
@@ -259,21 +396,36 @@ export function applyPage(s: Cookbook, request: ExchangeRequest, page: Page, pro
     const head = s.pending.find(p => p.id === op.operationId);
     if (!head || !same(head.operation, op)) throw new Error('Queued operation changed. Download again.');
     if (result.status !== 'accepted') {
-      const current = result.status === 'conflict' ? result.current : s.remote[key] ?? null;
+      let current = result.status === 'conflict' ? result.current : s.remote[key] ?? null;
+      if (isTrip(head) && result.status === 'conflict') {
+        if (current && (current.kind !== op.kind || current.recordId !== op.recordId || current.serverVersion !== result.serverVersion))
+          throw new Error('The trip comparison did not match this request. Changes retained for retry.');
+        // An idempotent retry can return the original conflict after the
+        // download stream has already provided a newer snapshot.
+        if (current && s.remote[key] && BigInt(s.remote[key].serverVersion) > BigInt(current.serverVersion)) current = s.remote[key];
+        if (retryTripConflict(s, head, current)) continue;
+      }
       review(s, op.kind, op.recordId, result.status === 'conflict' ? 'Both devices changed this record.' : 'The service declined this change (' + result.code + ').', current);
       continue;
     }
     s.pending.splice(s.pending.indexOf(head), 1);
     const next = s.pending.find(p => forKey(p, op.kind, op.recordId));
     if (next) {
-      next.operation = materialize(next, result.serverVersion, s.remote[key]);
+      next.operation = materialize(next, result.serverVersion, op.type === 'put' ? op : s.remote[key]);
+      if (isTrip(head) && op.type === 'put') next.tripBase = op.value as Trip;
       const problem = uploadProblem(next.operation);
       if (problem || op.type === 'delete' && next.value) review(s, op.kind, op.recordId, problem || 'Review before restoring a deleted record.', s.remote[key] ?? null);
     }
     // Acknowledgement supplies a base version, but only a downloaded snapshot supplies audit metadata.
     if (!s.remote[key] || BigInt(result.serverVersion) > BigInt(s.remote[key].serverVersion)) {
       s.awaitingSnapshots[key] = { serverVersion: result.serverVersion, deleted: head.value === null,
+        ...(isTrip(head) && head.value ? { trip: head.value as Trip } : {}),
         people: op.type === 'put' ? op.people : s.remote[key]?.people ?? [] };
+    } else if (isTrip(head) && !next && BigInt(s.remote[key].serverVersion) > BigInt(result.serverVersion)) {
+      // A lost response can be retried after a pull already consumed later
+      // versions while the head was pending. Install that newer state before
+      // another edit can use its revision with the older local ingredients.
+      receive(s, s.remote[key], protectedProgress);
     }
   }
   for (const row of page.changes) receive(s, row, protectedProgress);

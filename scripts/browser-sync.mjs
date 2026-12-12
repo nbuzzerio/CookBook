@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { chromium, devices, expect } from '@playwright/test';
 import { launchBrowser } from './browser-local.mjs';
 import { readLibrary } from './browser-storage.mjs';
+import { exerciseTripSharing } from './browser-trip-sync.mjs';
 import { openDatabase, migrate } from '../../personal-sync-service/dist/src/db/database.js';
 import { bootstrapOwner } from '../../personal-sync-service/dist/src/auth/auth.js';
 import { createApp } from '../../personal-sync-service/dist/src/http/app.js';
@@ -44,6 +45,15 @@ try {
   let loseId;
   const transient = [];
   const failuresAt = [];
+  // All fixture profiles share one loopback IP. Respect the actual PSS
+  // request budget between scenarios, including on very fast machines.
+  let remaining = Infinity, resetAt = 0;
+  async function allowBatch(count) {
+    const wait = resetAt - Date.now();
+    if (remaining >= count || wait <= 0) return;
+    console.log('Waiting for the service request window', { remaining, wait });
+    await new Promise(done => setTimeout(done, wait));
+  }
   app.use('/apps/recipes', (req, res, next) => markerUnavailable && req.path === '/release.json'
     ? res.sendStatus(503) : serveRelease(req, res, next));
   app.use((req, res, next) => {
@@ -56,6 +66,11 @@ try {
     if (req.path.endsWith('/exchange')) {
       const produce = res.json.bind(res);
       res.json = result => {
+        const budget = /r=(\d+); t=(\d+)/.exec(String(res.getHeader('RateLimit')));
+        if (budget) {
+          remaining = Number(budget[1]);
+          resetAt = Date.now() + Number(budget[2]) * 1000 + 250;
+        }
         exchanges.push({ request: req.body, result, status: res.statusCode });
         if (loseNextWrite && req.body.changes?.length && result.acceptedOperationIds?.length) {
           loseNextWrite = false; loseId = req.body.changes[0].operationId; res.socket.destroy(); return res;
@@ -322,6 +337,10 @@ try {
 
   assert.equal(await pc.page.evaluate(id => localStorage.getItem('countertop:v1:session:'+id),local.id),sessionBefore);
   assert.ok(exchanges.every(e=>!(e.request?.changes??[]).some(op=>!['recipe','shopping-note'].includes(op.kind))));
+  await allowBatch(145);
+  await exerciseTripSharing({ pc, phone, base, recipe: edited, button, idle, manual, importRecipes, record, exchanges });
+  await allowBatch(110);
+  assert.equal(await pc.page.evaluate(id => localStorage.getItem('countertop:v1:session:'+id),local.id),sessionBefore);
   // Simultaneous offline edits must expose both copies and allocate a new resolution operation.
   await phone.context.setOffline(true);
   await importRecipes(phone.page,[{ ...edited, name:'Phone choice' },{...recipe,id:'unrelated-conflict-fixture',name:'Unrelated dinner'}]);
@@ -433,7 +452,10 @@ try {
   await phone.page.getByLabel('Restore full cookbook backup file').setInputFiles({name:'restore.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(raw))});
   await phone.page.getByLabel('Replace my current cookbook and progress').check();
   const previous=records(); await button(phone.page,'Restore this backup').click();
-  await expect.poll(async()=>(await readLibrary(phone.page)).phase).toBe('preview');
+  await expect.poll(async () => {
+    const { phase, issue } = await readLibrary(phone.page);
+    return { phase, issue };
+  }, { timeout: 15000 }).toEqual({ phase: 'preview', issue: '' });
   assert.deepEqual(records(),previous);
   assert.equal((await readLibrary(phone.page)).privateNotes[recipe.id],'Restored private text');
   assert.ok((await readLibrary(phone.page)).pending.some(p=>p.recordId===big.id));

@@ -3,7 +3,7 @@ import { backupSchema, backupStateSchema, normalizeBackupState, pauseBackupSessi
 import { STORAGE_PREFIX, reportStorageWarning } from './persistence';
 
 type BackupStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
-export type CurrentCookbook = Pick<BackupState, 'recipes' | 'favorites' | 'theme' | 'shoppingPlan' | 'servings' | 'shoppingNotes'>;
+export type CurrentCookbook = Pick<BackupState, 'recipes' | 'favorites' | 'theme' | 'shoppingPlan' | 'servings' | 'shoppingNotes' | 'trips'>;
 export const LIBRARY_GENERATION_KEY = STORAGE_PREFIX + 'library-generation';
 export const RESTORE_JOURNAL_KEY = `${STORAGE_PREFIX}restore-journal`;
 export class RestoreRecoveryRequired extends Error {}
@@ -53,10 +53,10 @@ export function createFullBackup(current: CurrentCookbook, storage: BackupStorag
     ...current,
     ingredientChecks,
     sessions,
-    shoppingChecklist: readValue(storage, 'shopping-checklist', fields.shoppingChecklist, { checked: [], hidden: [] }),
+    shoppingChecklist: current.trips ? { checked: [], hidden: [] } : readValue(storage, 'shopping-checklist', fields.shoppingChecklist, { checked: [], hidden: [] }),
     dinnerTiming: readValue(storage, 'dinner-timing', fields.dinnerTiming, null),
   });
-  const backup = backupSchema.parse({ format: 'countertop-backup', version: 1, createdAt: now.toISOString(), state });
+  const backup = backupSchema.parse({ format: 'countertop-backup', version: current.trips ? 2 : 1, createdAt: now.toISOString(), state });
   serializeBackup(backup); // Apply the file-size limit before offering a download.
   return backup;
 }
